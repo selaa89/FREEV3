@@ -213,9 +213,9 @@ function M.InitModMenuTab()
             { Key = "ModMenu_ESPBox", UI = AliasMap.TitleSwitcher, Text = "ESP Box",
                 GetFunc = function() return _G.ZenkoConfig.ESPBox end,
                 SetFunc = function(_, v) _G.ZenkoConfig.ESPBox = v; return true end },
-            { Key = "ModMenu_Magic", UI = AliasMap.TitleSwitcher, Text = "MAGIC BULLET",
+           --[[ { Key = "ModMenu_Magic", UI = AliasMap.TitleSwitcher, Text = "MAGIC BULLET",
                 GetFunc = function() return _G.ZenkoConfig.EnableMagic end,
-                SetFunc = function(_, v) _G.ZenkoConfig.EnableMagic = v; return true end },
+                SetFunc = function(_, v) _G.ZenkoConfig.EnableMagic = v; return true end }, ]] --
             { Key = "ModMenu_Aim_Gyro_Ex", UI = AliasMap.TitleSwitcher, Text = "GYRO AIM", ExpandIndex = 0,
                 GetFunc = function() return _G.ZenkoConfig.EnableAimGyro == true end,
                 SetFunc = function(_, v)
