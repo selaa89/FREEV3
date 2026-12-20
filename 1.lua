@@ -64,7 +64,2125 @@ end
 function M.CountSkins()
     local count = 0
     for _ in pairs(M.SkinData) do count = count + 1 end
+    local staticWeapons = M.WEAPON_RES_IDS and #M.WEAPON_RES_IDS or 0
+    if count < staticWeapons then count = staticWeapons end
     return count
+end
+
+-- ============================================================
+-- OUTFIT DATA DARI SkinData.dat
+-- ============================================================
+-- Klasifikasi utama lewat CDataTable Item (ItemSubType/WardrobeTab), sama seperti 1.lua.
+-- Fallback pola ID: Suit 14xxxxxxx (7-9 digit), Bag 150100xxxx, Helmet 150200xxxx.
+M.OUTFIT_SUB = 403
+M.BAG_SUBS = { [501] = true, [504] = true }
+M.HELMET_SUBS = { [502] = true, [505] = true }
+M.TAB_CLOTHES = 3
+
+function M.ClassifyOutfitRes(resID)
+    local CDT = (M.CDataTable and M.CDataTable()) or _G.CDataTable
+    if CDT and CDT.GetTableData then
+        local ok, c = pcall(CDT.GetTableData, "Item", resID)
+        if ok and type(c) == "table" then
+            local st = tonumber(c.ItemSubType or c.itemSubType)
+            if st then
+                if st == M.OUTFIT_SUB then
+                    local tab = tonumber(c.WardrobeTab) or 0
+                    -- TAB_CLOTHES = baju terpisah (pants/shoes/tshirt), bukan suit penuh
+                    if tab ~= M.TAB_CLOTHES then return "suit" end
+                    return nil
+                  elseif M.BAG_SUBS[st] then
+                    return "bag"
+                  elseif M.HELMET_SUBS[st] then
+                    return "helmet"
+                end
+            end
+        end
+    end
+    local s = tostring(resID)
+    if s:match("^14%d+$") then return "suit"
+      elseif s:match("^150100%d+$") then return "bag"
+      elseif s:match("^150200%d+$") then return "helmet" end
+    return nil
+end
+
+function M.BuildOutfitLists()
+    local suits, bags, helmets = {}, {}, {}
+    for skinId, _ in pairs(M.SkinData) do
+        local id = tonumber(skinId)
+        if id then
+            local kind = M.ClassifyOutfitRes(id)
+            if kind == "suit" then suits[#suits + 1] = id
+              elseif kind == "bag" then bags[#bags + 1] = id
+              elseif kind == "helmet" then helmets[#helmets + 1] = id end
+        end
+    end
+    if #suits == 0 and #bags == 0 and #helmets == 0 then return false end
+    table.sort(suits); table.sort(bags); table.sort(helmets)
+    if #suits > 0 then _G.OutfitList = suits end
+    if #bags > 0 then _G.BagList = bags end
+    if #helmets > 0 then _G.HelmetList = helmets end
+    _G.OutfitMap = _G.OutfitMap or {}
+    _G.OutfitList = _G.OutfitList or {}
+    _G.BagList = _G.BagList or {}
+    _G.HelmetList = _G.HelmetList or {}
+    _G.OutfitMap.Suit = _G.OutfitList[1]
+    _G.OutfitMap.Bag = _G.BagList[1]
+    _G.OutfitMap.Helmet = _G.HelmetList[1]
+    if M.DEPOT then
+        M.DEPOT.itemList = nil
+        M.DEPOT.insIdCache = nil
+        M.DEPOT.cfgCache = nil
+    end
+    M.WriteLog(string.format("[OutfitData] suit=%d bag=%d helmet=%d (dari SkinData.dat)",
+    #_G.OutfitList, #_G.BagList, #_G.HelmetList))
+    return true
+end
+
+-- ============================================================
+-- DEPOT INJECTION (port dari 1.lua / AddOutfit)
+-- Tujuan: item dari SkinData.dat masuk ke entity depot wardrobe,
+-- muncul di inventory, dan bisa dipakai di lobby + sambenh.
+-- ============================================================
+M.DEPOT = {
+    INS_BASE = 2000000000,
+    PKG_SLOT = 3,
+    MELEE_ID = 108,
+    HAT_SUB = 401, MASK_SUB = 402, OUTFIT_SUB = 403, PANTS_SUB = 404,
+    SHOES_SUB = 405, GLASS_SUB = 407, GLIDER_SUB = 415, GLOVES_SUB = 452,
+    PARACHUTE_SUB = 701,
+    TAB_SUIT = 10, TAB_CLOTHES = 3,
+    HALL_THEME_TYPE = 202,
+    insToRes = {}, resToIns = {}, byWeapon = {}, queued = {},
+    installed = false,
+    rows = {}, -- insID -> row hasil inject (fallback lookup kalau entity beda objek)
+    hookDone = {},
+    worn = {}, -- resID per slot outfit yang benar-benar dipakai user
+    wornWeapon = nil, -- { wid = weaponID, res = resID, ins = insID }
+    wornVehicle = nil, -- { sub = subType, res = resID, ins = insID }
+}
+
+-- Chassis light kendaraan: bukan skin body, jangan diperlakukan sebagai skin kendaraan.
+M.CHASSIS_LIGHT_SUB = 7302
+M.CHASSIS_LIGHT_IDS = { [7302001] = true, [7302002] = true }
+M.SkinLoadedCache = {}
+local D = M.DEPOT
+
+D.HAT_SUBS = { [401] = true }
+D.FACE_SUBS = { [402] = true, [407] = true }
+D.BAG_SUBS = { [501] = true, [504] = true }
+D.HELMET_SUBS = { [502] = true, [505] = true }
+D.BODY_SUBS = { [404] = true, [405] = true, [501] = true, [504] = true, [502] = true, [505] = true }
+D.GLIDER_SUBS = { [413] = true, [414] = true, [415] = true }
+D.GUN_SUB = { [101] = true, [102] = true, [103] = true, [104] = true, [105] = true, [106] = true, [107] = true }
+
+D.CUST_SLOT = {
+    HatEquipemtSlot = 3, FaceEquipemtSlot = 4, ClothesEquipemtSlot = 5,
+    PantsEquipemtSlot = 6, ShoesEquipemtSlot = 7, BackpackEquipemtSlot = 8,
+    HelmetEquipemtSlot = 9, ParachuteEquipemtSlot = 11, GlassEquipemtSlot = 12,
+    GlideEquipemtSlot = 15, HandEffectEquipemtSlot = 16,
+}
+
+local function DepDataCenter()
+    local ok, dc = pcall(require, "client.slua.logic.wardrobe.logic_wardrobe_data_center")
+    if not ok or not dc then return nil end
+    local ok2, e = pcall(dc.GetWardrobeData)
+    return ok2 and e or nil
+end
+
+function M.GetDepotEntity()
+    local e = DepDataCenter()
+    if e and e.bInit then return e end
+    return nil
+end
+
+-- CDataTable: global dulu, fallback require
+local _cdt
+function M.CDataTable()
+    if _cdt then return _cdt end
+    if _G.CDataTable and _G.CDataTable.GetTableData then _cdt = _G.CDataTable; return _cdt end
+    local ok, m = pcall(require, "client.slua.config.ClientConfig.data_mgr")
+    if ok and m and m.GetTableData then _cdt = m end
+    return _cdt
+end
+
+function M.ItemCfg(resID)
+    resID = tonumber(resID)
+    if not resID then return nil end
+    D.cfgCache = D.cfgCache or {}
+    local hit = D.cfgCache[resID]
+    if hit then return hit end
+    local CDT = M.CDataTable()
+    if not CDT or not CDT.GetTableData then return nil end
+    local ok, c = pcall(CDT.GetTableData, "Item", resID)
+    if ok and type(c) == "table" then
+        D.cfgCache[resID] = c
+        return c
+    end
+    -- JANGAN cache negatif: config Item bisa belum ter-load saat init,
+    -- dan 1.lua juga tak pernah cache. Cache negatif bikin item selamanya
+    -- dianggap tanpa subtype -> salah rute equip.
+    return nil
+end
+
+-- Subtype fallback dari pola ID (sama seperti ClassifyOutfitRes / 1.lua)
+local function PatternSubType(resID)
+    local s = tostring(tonumber(resID) or 0)
+    if s:match("^14%d+$") then return M.DEPOT.OUTFIT_SUB end
+    if s:match("^150100%d+$") then return 501 end
+    if s:match("^150200%d+$") then return 502 end
+    return nil
+end
+
+function M.ItemSubType(resID)
+    local c = M.ItemCfg(resID)
+    local st = c and tonumber(c.ItemSubType or c.itemSubType) or nil
+    if st then return st end
+    return PatternSubType(resID)
+end
+
+function M.WardrobeTabOf(resID)
+    local c = M.ItemCfg(resID)
+    local tab = c and tonumber(c.WardrobeTab) or nil
+    if tab then return tab end
+    -- Sama seperti 1.lua: tab 0 dianggap bukan tshirt (bukan TAB_CLOTHES).
+    return 0
+end
+
+function M.IsSuitRes(resID)
+    if M.ItemSubType(resID) ~= D.OUTFIT_SUB then return false end
+    return M.WardrobeTabOf(resID) ~= D.TAB_CLOTHES
+end
+
+function M.IsTshirtRes(resID)
+    return M.ItemSubType(resID) == D.OUTFIT_SUB and M.WardrobeTabOf(resID) == D.TAB_CLOTHES
+end
+
+-- Hall theme (ItemType 202) - dipakai filter page PARACHUTE (mainTab 5), sama seperti 1.lua
+function M.IsHallThemeRes(resID)
+    local c = M.ItemCfg(tonumber(resID))
+    if not c then return false end
+    local t = c.ItemType or c.itemType
+    return tonumber(t) == D.HALL_THEME_TYPE
+end
+
+function M.WeaponIdFromSkin(resID)
+    local CDT = M.CDataTable()
+    if CDT and CDT.GetTableData then
+        local ok, m = pcall(CDT.GetTableData, "WeaponSkinMapping", resID)
+        if ok and type(m) == "table" then
+            local wid = tonumber(m.WeaponID or m.WeaponId)
+            if wid and wid > 0 then return wid end
+        end
+    end
+    -- Fallback: WeaponSkinMapping tidak ada / kosong (mis. SkinData hanya dari .dat).
+    -- Rumus "10" .. digit 4..7 resID, tervalidasi 251/251.
+    if M.DetermineWeaponBaseId then return M.DetermineWeaponBaseId(resID) end
+    return nil
+end
+
+function M.IsWeaponSkinRes(resID)
+    local st = M.ItemSubType(resID)
+    return (st and D.GUN_SUB[st]) or st == D.MELEE_ID or false
+end
+
+-- ---------- vehicle skin ----------
+function M.IsChassisLightId(resID)
+    return M.CHASSIS_LIGHT_IDS[tonumber(resID) or 0] == true
+end
+
+-- Parity 1.lua F.isVehicleRes: subType 900..6999, bukan chassis light.
+function M.VehicleSubType(resID)
+    local st = M.ItemSubType(resID)
+    return st and tonumber(st) or nil
+end
+
+function M.IsVehicleRes(resID)
+    resID = tonumber(resID)
+    if not resID or M.IsChassisLightId(resID) then return false end
+    local st = M.VehicleSubType(resID)
+    return st ~= nil and st >= 900 and st < 7000 and st ~= M.CHASSIS_LIGHT_SUB
+end
+
+function M.IsVehicleSkinRes(resID)
+    return M.IsVehicleRes(resID)
+end
+
+-- Semua resID kendaraan dari VehicleSkinMap.dat (map vehicleId -> list skinId)
+function M.BuildVehicleSkinResList()
+    local out, seen = {}, {}
+    for _, skins in pairs(M.VehicleSkinList or {}) do
+        if type(skins) == "table" then
+            for _, id in pairs(skins) do
+                id = tonumber(id)
+                if id and id > 0 and not seen[id] then
+                    seen[id] = true
+                    out[#out + 1] = id
+                end
+            end
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+-- Sub-cek: apakah resID vehicle skin dari map yang di-inject (bukan item lain)
+function M.IsInjectedVehicleSkin(resID)
+    return M.IsInjectedRes(resID) and M.IsVehicleRes(resID)
+end
+
+function M.IsInjectedRes(resID)
+    return D.resToIns[tonumber(resID) or 0] ~= nil
+end
+
+function M.IsInjectedIns(insID)
+    return D.insToRes[tonumber(insID) or 0] ~= nil
+end
+
+function M.InsForRes(resID)
+    return D.resToIns[tonumber(resID) or 0]
+end
+
+function M.DepotLater(sec, fn)
+    if _G.SetTimer then
+        if pcall(_G.SetTimer, sec, fn) then return end
+    end
+    local ok, tk = pcall(require, "common.time_ticker")
+    if ok and tk and tk.AddTimer then pcall(tk.AddTimer, sec, fn) end
+end
+
+-- ---------- inject ----------
+function M.DepotFirstInsForRes(entity, resID)
+    local arr = entity and entity.ResIDToIndexArrayMap and entity.ResIDToIndexArrayMap[resID]
+    if not arr then return nil end
+    for _, idx in pairs(arr) do
+        local d = entity._data and entity._data[idx]
+        if d and (tonumber(d.count) or 0) > 0 then
+            return tonumber(d.instid or d.insID)
+        end
+    end
+    return nil
+end
+
+function M.EnsureDepotItemValid(insID)
+    insID = tonumber(insID)
+    if not insID then return end
+    local function scrub(d)
+        if type(d) ~= "table" then return end
+        d.expire_ts = 0
+        d.expireTS = 0
+        d.expireTs = 0
+        d.expire_time = 0
+        d.expireTime = 0
+        d.expiredDate = 0
+        d.expired_at = 0
+        if d.valid_hours ~= nil then d.valid_hours = 0 end
+        if d.validHours ~= nil then d.validHours = 0 end
+        if d.count ~= nil and (tonumber(d.count) or 0) <= 0 then d.count = 1 end
+    end
+    pcall(function()
+        local e = DepDataCenter()
+        if e and e.GetDataByInsID then scrub(e:GetDataByInsID(insID)) end
+        local wd = require("client.slua.logic.wardrobe.wardrobe_data")
+        scrub(wd:GetHallDepotItemDataByInsID(insID))
+        if wd.GetValidHallDepotItemDataByInsID then
+            scrub(wd:GetValidHallDepotItemDataByInsID(insID))
+        end
+    end)
+end
+
+function M.DepotInjectOne(entity, resID, insID)
+    resID, insID = tonumber(resID), tonumber(insID)
+    if not resID or not insID then return false end
+    local owned = M.DepotFirstInsForRes(entity, resID)
+    if owned then
+        M.EnsureDepotItemValid(owned)
+        D.resToIns[resID] = owned
+        D.insToRes[owned] = resID
+        return true
+    end
+    -- Field expire harus lengkap: UI baca banyak nama (expire_ts/expireTS/expire_time/expiredDate).
+    -- Kalau salah satu tertinggal non-nol, tooltip menampilkan "Expired".
+    local row = {
+        instid = insID, insID = insID,
+        res_id = resID, resID = resID,
+        count = 1, lock_cnt = 0, isnew = 0,
+        valid_hours = 0, validHours = 0,
+        expire_ts = 0, expireTS = 0, expireTs = 0,
+        expire_time = 0, expireTime = 0, expiredDate = 0,
+        color = 0, pattern = 0, bLock = false, bNew = false,
+    }
+    local ok = pcall(function() entity:AddData(row) end)
+    if not ok then return false end
+    D.rows[insID] = row
+    pcall(function()
+        local CDT = _G.CDataTable
+        if entity.LoadConfigForData and CDT and CDT.GetTableData then
+            local idx = entity._DataCount
+            if idx and entity._data and entity._data[idx] then
+                entity:LoadConfigForData(entity._data[idx], CDT.GetTableData)
+            end
+        end
+    end)
+    -- AddData di client kadang tidak mengisi index map (dipakai UI untuk list + lookup).
+    -- Kalau map tidak diisi, item ada di _data tapi tak pernah tampil di wardrobe.
+    pcall(function()
+        local idx
+        local dc = entity._DataCount
+        if dc and entity._data and entity._data[dc] then
+            local d = entity._data[dc]
+            if tonumber(d.instid or d.insID) == insID then idx = dc end
+        end
+        if not idx and entity._data then
+            for i = #entity._data, 1, -1 do
+                local d = entity._data[i]
+                if d and tonumber(d.instid or d.insID) == insID then idx = i break end
+            end
+        end
+        if not idx then return end
+        entity._DataCount = math.max(tonumber(entity._DataCount) or 0, idx)
+        entity.ResIDToIndexArrayMap = entity.ResIDToIndexArrayMap or {}
+        local arr = entity.ResIDToIndexArrayMap[resID]
+        if not arr then arr = {} entity.ResIDToIndexArrayMap[resID] = arr end
+        local has = false
+        for _, v in pairs(arr) do if tonumber(v) == idx then has = true break end end
+        if not has then arr[#arr + 1] = idx end
+        entity.InsIDToIndexMap = entity.InsIDToIndexMap or {}
+        entity.InsIDToIndexMap[insID] = idx
+        if entity.IndexToInsIDMap then entity.IndexToInsIDMap[idx] = insID end
+    end)
+    D.insToRes[insID] = resID
+    D.resToIns[resID] = insID
+    return true
+end
+
+function M.DepotInjectArmory(resID, insID)
+    local wid = M.WeaponIdFromSkin(resID)
+    if not wid then return end
+    pcall(function()
+        local Arm = require("client.logic.armory.logic_armory")
+        Arm.rsp_list = Arm.rsp_list or { skin_list = {}, install_list = {} }
+        Arm.rsp_list.skin_list = Arm.rsp_list.skin_list or {}
+        Arm.rsp_list.install_list = Arm.rsp_list.install_list or {}
+        if not Arm.rsp_list.skin_list[wid] then Arm.rsp_list.skin_list[wid] = {} end
+        Arm.rsp_list.skin_list[wid][resID] = { is_open = 1 }
+        Arm.WardrobeInsList = Arm.WardrobeInsList or {}
+        Arm.WardrobeInsList[resID] = insID
+    end)
+end
+
+-- Daftar resID yang di-inject: outfit/bag/helmet dari SkinData.dat + weapon skin
+-- Urutan HARUS stabil -> insID = INS_BASE + posisi index tidak berubah antar panggilan.
+function M.BuildDepotItemList()
+    if D.itemList then return D.itemList end
+    local list, seen = {}, {}
+    local function push(id)
+        id = tonumber(id)
+        if not id or seen[id] then return end
+        seen[id] = true
+        list[#list + 1] = id
+    end
+    local function sortedPush(t)
+        local arr = {}
+        for _, id in ipairs(t or {}) do arr[#arr + 1] = tonumber(id) end
+        table.sort(arr)
+        for _, id in ipairs(arr) do push(id) end
+    end
+    sortedPush(_G.OutfitList)
+    sortedPush(_G.BagList)
+    sortedPush(_G.HelmetList)
+    -- Weapon skin: daftar statis 251 resID (1.lua) digabung dengan yang ada di
+    -- SkinData.dat. Tanpa daftar statis, weapon yang tidak ada di .dat tidak
+    -- pernah ter-inject ke depot.
+    local weapons, wseen = {}, {}
+    local function pushWeapon(id)
+        id = tonumber(id)
+        if id and id > 0 and not wseen[id] and M.DetermineWeaponBaseId(id) then
+            wseen[id] = true
+            weapons[#weapons + 1] = id
+        end
+    end
+    for _, id in ipairs(M.WEAPON_RES_IDS or {}) do pushWeapon(id) end
+    for skinId, _ in pairs(M.SkinData or {}) do
+        local id = tonumber(skinId)
+        if id and M.IsWeaponSkinRes(id) then pushWeapon(id) end
+    end
+    table.sort(weapons)
+    for _, id in ipairs(weapons) do push(id) end
+    -- Vehicle skin dari VehicleSkinMap.dat. Ditaruh SETELAH weapon supaya insID
+    -- outfit/weapon yang sudah terpasang tidak bergeser.
+    sortedPush(M.BuildVehicleSkinResList())
+    sortedPush(_G.DepotExtraItems)
+    D.itemList = list
+    return list
+end
+
+-- insID stabil per resID (cache; fallback hitung dari posisi list)
+function M.DepotInsIdFor(resID)
+    resID = tonumber(resID)
+    if not resID then return nil end
+    if D.resToIns[resID] then return D.resToIns[resID] end
+    if D.insIdCache and D.insIdCache[resID] then return D.insIdCache[resID] end
+    for i, id in ipairs(M.BuildDepotItemList()) do
+        if id == resID then
+            local insID = D.INS_BASE + i
+            D.insIdCache = D.insIdCache or {}
+            D.insIdCache[resID] = insID
+            return insID
+        end
+    end
+    return nil
+end
+
+function M.DepotInjectAll(entity)
+    entity = entity or M.GetDepotEntity()
+    if not entity or not entity.bInit then return false end
+    if _G.ZenkoDepotInjectBusy then return false end
+    _G.ZenkoDepotInjectBusy = true
+    local n = 0
+    local items = M.BuildDepotItemList()
+    for i, resID in ipairs(items) do
+        local insID = D.INS_BASE + i
+        D.insIdCache = D.insIdCache or {}
+        D.insIdCache[resID] = insID
+        if M.DepotInjectOne(entity, resID, insID) then
+            n = n + 1
+            if M.IsWeaponSkinRes(resID) then
+                M.DepotInjectArmory(resID, D.resToIns[resID] or insID)
+            end
+        end
+    end
+    for res, ins in pairs(D.resToIns) do M.EnsureDepotItemValid(ins) end
+    _G.ZenkoDepotInjectBusy = false
+    M.WriteLog(string.format("[DepotInject] injected=%d total=%d", n, #items))
+    return n > 0
+end
+
+-- ---------- refresh UI ----------
+function M.RefreshWardrobeUI()
+    pcall(function()
+        if EventSystem and EVENTTYPE_WARDROBE then
+            if EVENTID_WARDROBE_UPDATE_ITEM_LIST then
+                EventSystem:postEvent(EVENTTYPE_WARDROBE, EVENTID_WARDROBE_UPDATE_ITEM_LIST)
+            end
+            if EVENTID_WARDROBE_UPDATE_AVATAR_LIST then
+                EventSystem:postEvent(EVENTTYPE_WARDROBE, EVENTID_WARDROBE_UPDATE_AVATAR_LIST)
+            end
+            if EVENTID_WARDROBE_UPDATE_GUN_LIST then
+                EventSystem:postEvent(EVENTTYPE_WARDROBE, EVENTID_WARDROBE_UPDATE_GUN_LIST, -1)
+            end
+        end
+    end)
+end
+
+function M.ScheduleDepotRefresh()
+    D.refreshGen = (D.refreshGen or 0) + 1
+    local gen = D.refreshGen
+    M.DepotLater(0.4, function()
+        if gen ~= D.refreshGen then return end
+        M.RefreshWardrobeUI()
+    end)
+end
+
+-- ---------- resource ready ----------
+function M.DepotResourcesReady(resID)
+    resID = tonumber(resID)
+    if not resID or resID <= 0 then return false end
+    if not M.IsInjectedRes(resID) then return true end
+    local ready = false
+    pcall(function()
+        local PufferConst = require("client.slua.logic.download.puffer_const")
+        local mgr = ModuleManager.GetModule(ModuleManager.CommonModuleConfig.puffer_odpak_manager)
+        if mgr and mgr.GetStateByItemID then
+            ready = mgr:GetStateByItemID(resID) == PufferConst.ENUM_DownloadState.Done
+        end
+    end)
+    return ready
+end
+
+function M.RequestDepotResource(resID)
+    resID = tonumber(resID)
+    if not resID or resID <= 0 or not M.IsInjectedRes(resID) then return end
+    if M.DepotResourcesReady(resID) then return end
+    if D.queued[resID] then return end
+    D.queued[resID] = true
+    pcall(function()
+        local PM = require("client.slua.logic.download.puffer.puffer_manager")
+        local PufferConst = require("client.slua.logic.download.puffer_const")
+        PM.Download(PufferConst.ENUM_DownloadType.ODPAK, { resID }, "ZenkoDepot", function()
+            D.queued[resID] = nil
+        end)
+    end)
+end
+
+-- ---------- wear ----------
+function M.FindWornInsBySubType(st, filterFn)
+    st = tonumber(st)
+    if not st then return nil end
+    local foundIns, foundRes
+    pcall(function()
+        local wd = require("client.slua.logic.wardrobe.wardrobe_data")
+        local AvatarData = require("client.logic.data.AvatarData")
+        for _, ins in pairs(AvatarData.GetRoleWear()) do
+            ins = tonumber(ins)
+            if ins and ins > 0 then
+                local d = wd:GetHallDepotItemDataByInsID(ins)
+                if d and tonumber(d.itemSubType) == st then
+                    local res = tonumber(d.resID or d.res_id)
+                    if not filterFn or filterFn(res, d) then
+                        foundIns, foundRes = ins, res
+                        break
+                    end
+                end
+            end
+        end
+    end)
+    return foundIns, foundRes
+end
+
+function M.RemoveRoleWearBySubType(st, filterFn)
+    st = tonumber(st)
+    if not st then return end
+    pcall(function()
+        local wd = require("client.slua.logic.wardrobe.wardrobe_data")
+        local AvatarData = require("client.logic.data.AvatarData")
+        for _, ins in pairs(AvatarData.GetRoleWear()) do
+            ins = tonumber(ins)
+            if ins and ins > 0 then
+                local d = wd:GetHallDepotItemDataByInsID(ins)
+                if d and tonumber(d.itemSubType) == st then
+                    local res = tonumber(d.resID or d.res_id)
+                    if not filterFn or filterFn(res, d) then
+                        AvatarData.RemoveRoleWearDataByValue(ins)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+function M.SyncFashionBagRolewear()
+    pcall(function()
+        local fbd = require("client.slua.logic.wardrobe.fashionbag.fashionbag_data")
+        fbd:SaveRolewearToFashionBag(fbd:GetFashionBagUseIndex())
+    end)
+end
+
+local function DepotRoleSlot(st)
+    local slot = D.PKG_SLOT
+    pcall(function()
+        local wfu = require("client.slua.logic.wardrobe.fashionbag.wardrobe_fashion_utils")
+        local idx = wfu.GetRoleWearIndexBySubType and wfu:GetRoleWearIndexBySubType(st)
+        if idx then slot = idx end
+    end)
+    return slot
+end
+
+local function DepotHallItem(insID)
+    local d
+    pcall(function()
+        local wd = require("client.slua.logic.wardrobe.wardrobe_data")
+        d = wd:GetHallDepotItemDataByInsID(insID)
+    end)
+    return d
+end
+
+function M.DepotResolveRes(insID)
+    insID = tonumber(insID)
+    local resID = D.insToRes[insID or 0]
+    if resID then return resID end
+    local d = DepotHallItem(insID)
+    resID = d and tonumber(d.resID or d.res_id)
+    if not resID then
+        pcall(function()
+            local e = M.GetDepotEntity()
+            local row = e and e.GetDataByInsID and e:GetDataByInsID(insID)
+            resID = row and tonumber(row.res_id or row.resID)
+        end)
+    end
+    if not resID and D.rows then
+        local row = D.rows[insID]
+        resID = row and tonumber(row.res_id or row.resID)
+    end
+    if resID and resID > 0 then
+        D.insToRes[insID] = resID
+        D.resToIns[resID] = insID
+    end
+    return resID
+end
+
+-- ============================================================
+-- APPLY KE AVATAR LOKAL (lobby + match)
+-- ============================================================
+-- Tulis resID ke SlotSyncData avatar lokal supaya outfit benar-benar terlihat.
+function M.ApplySlotSkin(comp, resID, slotID)
+    resID, slotID = tonumber(resID), tonumber(slotID)
+    if not comp or not resID or resID <= 0 or not slotID then return false end
+    local changed, already = false, false
+    pcall(function()
+        if not slua.isValid(comp) then return end
+        local net = comp.NetAvatarData
+        if not net then return end
+        local applyData = net.SlotSyncData
+        if not applyData or not slua.isValid(applyData) then return end
+        for i = 0, applyData:Num() - 1 do
+            local eq = applyData:Get(i)
+            if eq and eq.SlotID == slotID then
+                local cur = tonumber(eq.ItemId) or tonumber(eq.ItemID) or 0
+                if cur == resID then
+                    already = true
+                  else
+                    if not M.SkinLoadedCache[resID] then
+                        pcall(DownloadODPAKFile, resID)
+                        M.SkinLoadedCache[resID] = true
+                    end
+                    eq.ItemId = resID
+                    if eq.ItemID ~= nil then eq.ItemID = resID end
+                    applyData:Set(i, eq)
+                    changed = true
+                end
+                break
+            end
+        end
+        if changed and comp.OnRep_BodySlotStateChanged then comp:OnRep_BodySlotStateChanged() end
+    end)
+    return changed or already
+end
+
+function M.ApplyLobbyEquip()
+    local GameplayData = require("GameLua.GameCore.Data.GameplayData")
+    local self = GameplayData.GetPlayerCharacter()
+    if not slua.isValid(self) then return false end
+    local comp
+    pcall(function() comp = self:getAvatarComponent2() end)
+    if not comp or not slua.isValid(comp) then return false end
+    local bu = import("BackpackUtils")
+    local w = D.worn or {}
+    local any = false
+    if w.suit then
+        any = M.ApplySlotSkin(comp, w.suit, D.CUST_SLOT.ClothesEquipemtSlot) or any
+    end
+    if w.bag then
+        local lvl = 1
+        pcall(function()
+            local net = comp.NetAvatarData
+            local applyData = net and net.SlotSyncData
+            if applyData and slua.isValid(applyData) then
+                for i = 0, applyData:Num() - 1 do
+                    local eq = applyData:Get(i)
+                    if eq and eq.SlotID == D.CUST_SLOT.BackpackEquipemtSlot then
+                        lvl = bu and bu.GetEquipmentBagLevel(eq.AdditionalItemID) or 1
+                        break
+                    end
+                end
+            end
+        end)
+        any = M.ApplySlotSkin(comp, w.bag + (lvl - 1) * 1000, D.CUST_SLOT.BackpackEquipemtSlot) or any
+    end
+    if w.helmet then
+        local lvl = 1
+        pcall(function()
+            local net = comp.NetAvatarData
+            local applyData = net and net.SlotSyncData
+            if applyData and slua.isValid(applyData) then
+                for i = 0, applyData:Num() - 1 do
+                    local eq = applyData:Get(i)
+                    if eq and eq.SlotID == D.CUST_SLOT.HelmetEquipemtSlot then
+                        lvl = bu and bu.GetEquipmentHelmetLevel(eq.AdditionalItemID) or 1
+                        break
+                    end
+                end
+            end
+        end)
+        any = M.ApplySlotSkin(comp, w.helmet + (lvl - 1) * 1000, D.CUST_SLOT.HelmetEquipemtSlot) or any
+    end
+    if w.pants then any = M.ApplySlotSkin(comp, w.pants, D.CUST_SLOT.PantsEquipemtSlot) or any end
+    if w.shoes then any = M.ApplySlotSkin(comp, w.shoes, D.CUST_SLOT.ShoesEquipemtSlot) or any end
+    if w.gloves then any = M.ApplySlotSkin(comp, w.gloves, D.CUST_SLOT.HandEffectEquipemtSlot) or any end
+    if w.mask then any = M.ApplySlotSkin(comp, w.mask, D.CUST_SLOT.FaceEquipemtSlot) or any end
+    if w.glass then any = M.ApplySlotSkin(comp, w.glass, D.CUST_SLOT.GlassEquipemtSlot) or any end
+    if w.hat then any = M.ApplySlotSkin(comp, w.hat, D.CUST_SLOT.HatEquipemtSlot) or any end
+    if w.tshirt then any = M.ApplySlotSkin(comp, w.tshirt, D.CUST_SLOT.ClothesEquipemtSlot) or any end
+    return any
+end
+
+function M.ScheduleLobbyReapply()
+    if D.reapplyGen == nil then D.reapplyGen = 0 end
+    D.reapplyGen = D.reapplyGen + 1
+    local gen = D.reapplyGen
+    M.DepotLater(0.2, function()
+        if gen ~= D.reapplyGen then return end
+        M.RefreshLobbyAvatar()
+    end)
+end
+
+-- Apply ke avatar lokal + minta lobby redraw
+function M.RefreshLobbyAvatar()
+    local applied = false
+    local ok, res = pcall(M.ApplyLobbyEquip)
+    if ok then applied = res else M.WriteLog("[DepotInject] ApplyLobbyEquip ERR: " .. tostring(res)) end
+    pcall(function()
+        if EventSystem and EVENTTYPE_LOBBY_SOCIAL and EVENTID_SOCIAL_LOBBY_REFRESH_AVATAR then
+            EventSystem:postEvent(EVENTTYPE_LOBBY_SOCIAL, EVENTID_SOCIAL_LOBBY_REFRESH_AVATAR)
+        end
+    end)
+    pcall(function()
+        if DataMgr and DataMgr.UpdateRoleWearData then DataMgr.UpdateRoleWearData() end
+    end)
+    if D.logApply then
+        D.logApply = false
+        local parts = {}
+        for k, v in pairs(D.worn or {}) do parts[#parts + 1] = k .. "=" .. tostring(v) end
+        table.sort(parts)
+        M.WriteLog("[DepotInject] apply slot changed=" .. tostring(applied) ..
+        " worn={" .. table.concat(parts, ",") .. "}")
+    end
+end
+
+-- Catat resID yang benar-benar dipakai user per slot (dipakai ApplyLocalPlayerSkins)
+function M.MarkWorn(kind, resID)
+    resID = tonumber(resID)
+    if not resID or resID <= 0 then return end
+    D.worn = D.worn or {}
+    D.worn[kind] = resID
+    D.logApply = true
+end
+
+-- pcall + log: error di jalur equip tidak boleh hilang tanpa jejak.
+function M.PcallLog(tag, fn)
+    local ok, err = pcall(fn)
+    if not ok then
+        M.WriteLog(string.format("[DepotInject] %s ERR: %s", tostring(tag), tostring(err)))
+    end
+    return ok
+end
+
+-- Panggil on_depot_put_on_rsp (UI + state lokal). Return true kalau handler ada & jalan.
+function M.EmitPutOnRsp(tag, item, olditem, slot, insID, oldIns)
+    local ok, err = pcall(function()
+        local WRH = require("client.network.Protocol.WardRobeHandler")
+        if not WRH or not WRH.on_depot_put_on_rsp then
+            error("on_depot_put_on_rsp missing")
+        end
+        WRH.on_depot_put_on_rsp(NetErrorCode_NONE or "ok", item, olditem, slot, insID, oldIns or 0)
+    end)
+    if not ok then
+        M.WriteLog(string.format("[DepotInject] %s put_on_rsp ERR: %s", tostring(tag), tostring(err)))
+    end
+    return ok
+end
+
+function M.PutOnOutfit(insID)
+    insID = tonumber(insID)
+    if not insID then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID or resID <= 0 then return false end
+    M.EnsureDepotItemValid(insID)
+    -- JANGAN return: kalau resource belum ready, tetap pasang lokal + download di background.
+    -- (kalau return false, request diteruskan ke server -> server tolak -> toast "Expired")
+    if not M.DepotResourcesReady(resID) then M.RequestDepotResource(resID) end
+    if not M.IsSuitRes(resID) then return M.PutOnRoleWear(insID) end
+    local d = M.DepotItemRow(insID, resID)
+    if not d then return false end
+
+    local suitFilter = function(r) return M.IsSuitRes(r) end
+    local oldIns, oldRes = M.FindWornInsBySubType(D.OUTFIT_SUB, suitFilter)
+    M.RemoveRoleWearBySubType(D.OUTFIT_SUB, suitFilter)
+
+    local slot = DepotRoleSlot(D.OUTFIT_SUB)
+    local olditem
+    if oldIns and oldIns ~= insID then
+        olditem = { res_id = oldRes or D.insToRes[oldIns], count = 1, instid = oldIns }
+    end
+    local ok = M.EmitPutOnRsp("suit", { res_id = resID, count = 1, instid = insID },
+    olditem, slot, insID, oldIns)
+    pcall(function()
+        local av = require("client.slua.logic.wardrobe.logic_wardrobe_avatar")
+        av:AddToWearInfo(D.OUTFIT_SUB, insID, resID, 0, 0)
+        M.SyncFashionBagRolewear()
+    end)
+    M.MarkWorn("suit", resID)
+    D.logApply = true
+    M.ScheduleLobbyReapply()
+    -- ok=false hanya berarti handler rsp gagal; state lokal sudah kita tandai worn,
+    -- jadi jangan laporkan gagal (kalau false, pemanggil bisa jatuh ke server).
+    return true
+end
+
+function M.PutOnRoleWear(insID)
+    insID = tonumber(insID)
+    if not insID then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID or resID <= 0 then return false end
+    M.EnsureDepotItemValid(insID)
+    -- JANGAN return: kalau resource belum ready, tetap pasang lokal + download di background.
+    -- (kalau return false, request diteruskan ke server -> server tolak -> toast "Expired")
+    if not M.DepotResourcesReady(resID) then M.RequestDepotResource(resID) end
+    local d = M.DepotItemRow(insID, resID)
+    if not d then
+        M.WriteLog(string.format("[DepotInject] rolewear: no row ins=%d res=%d", insID, resID))
+        return false
+    end
+    local st = M.ItemSubType(resID) or tonumber(d.itemSubType)
+    if not st then
+        M.WriteLog(string.format("[DepotInject] rolewear: no subtype ins=%d res=%d", insID, resID))
+        return false
+    end
+    local canWear = D.FACE_SUBS[st] or D.BODY_SUBS[st] or st == D.GLOVES_SUB
+    or (st == D.OUTFIT_SUB and M.WardrobeTabOf(resID) == D.TAB_CLOTHES)
+    if not canWear then
+        M.WriteLog(string.format("[DepotInject] rolewear: cannot wear ins=%d res=%d st=%s tab=%s",
+        insID, resID, tostring(st), tostring(M.WardrobeTabOf(resID))))
+        return false
+    end
+
+    local filterFn
+    if st == D.OUTFIT_SUB then
+        filterFn = function(r) return M.WardrobeTabOf(r) == D.TAB_CLOTHES end
+    end
+    local oldIns, oldRes = M.FindWornInsBySubType(st, filterFn)
+    M.RemoveRoleWearBySubType(st, filterFn)
+
+    local slot = DepotRoleSlot(st)
+    local olditem
+    if oldIns and oldIns ~= insID then
+        olditem = { res_id = oldRes or D.insToRes[oldIns], count = 1, instid = oldIns }
+    end
+    local ok = M.EmitPutOnRsp("rolewear", { res_id = resID, count = 1, instid = insID,
+        color = d.color, pattern = d.pattern }, olditem, slot, insID, oldIns)
+
+    if D.BAG_SUBS[st] or D.HELMET_SUBS[st] then
+        pcall(function()
+            DataMgr.equipmentSkinInsIDTable = DataMgr.equipmentSkinInsIDTable or {}
+            DataMgr.equipmentSkinInsIDTable[st] = insID
+            local fbd = require("client.slua.logic.wardrobe.fashionbag.fashionbag_data")
+            local bag = fbd.GetCurrentFashionBag and fbd:GetCurrentFashionBag()
+            if bag then
+                if st == 501 or st == 504 then
+                    DataMgr.equipmentSkinInsIDTable[504] = insID
+                    bag.bag_skin = insID
+                  elseif st == 502 or st == 505 then
+                    DataMgr.equipmentSkinInsIDTable[505] = insID
+                    bag.helmet_skin = insID
+                end
+            end
+        end)
+    end
+    pcall(M.SyncFashionBagRolewear)
+    -- catat slot yang dipakai
+    if D.BAG_SUBS[st] then M.MarkWorn("bag", resID)
+      elseif D.HELMET_SUBS[st] then M.MarkWorn("helmet", resID)
+      elseif st == 404 then M.MarkWorn("pants", resID)
+      elseif st == 405 then M.MarkWorn("shoes", resID)
+      elseif st == 402 then M.MarkWorn("mask", resID)
+      elseif st == 407 then M.MarkWorn("glass", resID)
+      elseif st == D.OUTFIT_SUB then M.MarkWorn("tshirt", resID) end
+    M.ScheduleLobbyReapply()
+    return true
+end
+
+function M.PutOnHat(insID)
+    insID = tonumber(insID)
+    if not insID then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID or resID <= 0 then return false end
+    M.EnsureDepotItemValid(insID)
+    -- JANGAN return: kalau resource belum ready, tetap pasang lokal + download di background.
+    -- (kalau return false, request diteruskan ke server -> server tolak -> toast "Expired")
+    if not M.DepotResourcesReady(resID) then M.RequestDepotResource(resID) end
+    local d = M.DepotItemRow(insID, resID)
+    if not d then return false end
+    local st = M.ItemSubType(resID) or D.HAT_SUB
+    local oldIns, oldRes = M.FindWornInsBySubType(st)
+    if not oldIns and st ~= D.HAT_SUB then oldIns, oldRes = M.FindWornInsBySubType(D.HAT_SUB) end
+    M.RemoveRoleWearBySubType(st)
+    if st ~= D.HAT_SUB then M.RemoveRoleWearBySubType(D.HAT_SUB) end
+
+    local slot = DepotRoleSlot(st)
+    local olditem
+    if oldIns and oldIns ~= insID then
+        olditem = { res_id = oldRes or D.insToRes[oldIns], count = 1, instid = oldIns }
+    end
+    local ok = M.EmitPutOnRsp("hat", { res_id = resID, count = 1, instid = insID,
+        color = d.color, pattern = d.pattern }, olditem, slot, insID, oldIns)
+    pcall(function()
+        local fbd = require("client.slua.logic.wardrobe.fashionbag.fashionbag_data")
+        if fbd.SetHeadShow then fbd:SetHeadShow(insID) end
+    end)
+    pcall(M.SyncFashionBagRolewear)
+    M.MarkWorn("hat", resID)
+    M.ScheduleLobbyReapply()
+    return true
+end
+
+function M.PutOnFaceAccessory(insID)
+    insID = tonumber(insID)
+    if not insID then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID or resID <= 0 then return false end
+    M.EnsureDepotItemValid(insID)
+    -- JANGAN return: kalau resource belum ready, tetap pasang lokal + download di background.
+    -- (kalau return false, request diteruskan ke server -> server tolak -> toast "Expired")
+    if not M.DepotResourcesReady(resID) then M.RequestDepotResource(resID) end
+    local d = M.DepotItemRow(insID, resID)
+    if not d then return false end
+    local st = M.ItemSubType(resID) or tonumber(d.itemSubType)
+    if not D.FACE_SUBS[st] then return false end
+    local oldIns, oldRes = M.FindWornInsBySubType(st)
+    M.RemoveRoleWearBySubType(st)
+    local slot = (st == D.MASK_SUB) and 2 or 6
+    pcall(function()
+        local wfu = require("client.slua.logic.wardrobe.fashionbag.wardrobe_fashion_utils")
+        local idx = wfu.GetRoleWearIndexBySubType and wfu:GetRoleWearIndexBySubType(st)
+        if idx then slot = idx end
+    end)
+    local olditem
+    if oldIns and oldIns ~= insID then
+        olditem = { res_id = oldRes or D.insToRes[oldIns], count = 1, instid = oldIns }
+    end
+    local ok = M.EmitPutOnRsp("face", { res_id = resID, count = 1, instid = insID,
+        color = d.color, pattern = d.pattern }, olditem, slot, insID, oldIns)
+    pcall(M.SyncFashionBagRolewear)
+    if st == 402 then M.MarkWorn("mask", resID) else M.MarkWorn("glass", resID) end
+    M.ScheduleLobbyReapply()
+    return true
+end
+
+function M.PutOnGloves(insID)
+    insID = tonumber(insID)
+    if not insID then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID or resID <= 0 then return false end
+    M.EnsureDepotItemValid(insID)
+    -- JANGAN return: kalau resource belum ready, tetap pasang lokal + download di background.
+    -- (kalau return false, request diteruskan ke server -> server tolak -> toast "Expired")
+    if not M.DepotResourcesReady(resID) then M.RequestDepotResource(resID) end
+    local d = M.DepotItemRow(insID, resID)
+    if not d then return false end
+    local oldIns, oldRes = M.FindWornInsBySubType(D.GLOVES_SUB)
+    M.RemoveRoleWearBySubType(D.GLOVES_SUB)
+    local slot = DepotRoleSlot(D.GLOVES_SUB)
+    local olditem
+    if oldIns and oldIns ~= insID then
+        olditem = { res_id = oldRes or D.insToRes[oldIns], count = 1, instid = oldIns }
+    end
+    local ok = M.EmitPutOnRsp("gloves", { res_id = resID, count = 1, instid = insID,
+        color = d.color, pattern = d.pattern, expire_ts = 0 }, olditem, slot, insID, oldIns)
+    pcall(function()
+        local av = require("client.slua.logic.wardrobe.logic_wardrobe_avatar")
+        av:AddToWearInfo(D.GLOVES_SUB, insID, resID, d.color or 0, d.pattern or 0)
+        DataMgr.UpdateRoleWearData(insID, oldIns or 0)
+        av:AvatarChange(resID, true, d.color, d.pattern)
+    end)
+    pcall(M.RefreshWardrobeUI)
+    M.MarkWorn("gloves", resID)
+    M.ScheduleLobbyReapply()
+    return true
+end
+
+function M.TakeOffInjected(insID)
+    insID = tonumber(insID)
+    if not insID then return end
+    local resID = D.insToRes[insID]
+    if not resID then return end
+    local st = M.ItemSubType(resID)
+    pcall(function()
+        local WRH = require("client.network.Protocol.WardRobeHandler")
+        WRH.on_depot_put_down_rsp(NetErrorCode_NONE or "ok", { res_id = resID, count = 1 }, insID)
+    end)
+    pcall(function()
+        local AvatarData = require("client.logic.data.AvatarData")
+        AvatarData.RemoveRoleWearDataByValue(insID)
+    end)
+    if st and (st == D.HAT_SUB or D.HAT_SUBS[st]) then
+        pcall(function()
+            local fbd = require("client.slua.logic.wardrobe.fashionbag.fashionbag_data")
+            local bag = fbd.GetCurrentFashionBag and fbd:GetCurrentFashionBag()
+            if bag and tonumber(bag.head_show) == insID and fbd.SetHeadShow then fbd:SetHeadShow(0) end
+        end)
+    end
+    if st and (D.BAG_SUBS[st] or D.HELMET_SUBS[st]) then
+        pcall(function()
+            local t = DataMgr.equipmentSkinInsIDTable
+            if t then
+                for _, k in ipairs({ st, 504, 505 }) do
+                    if tonumber(t[k]) == insID then t[k] = 0 end
+                end
+            end
+            local fbd = require("client.slua.logic.wardrobe.fashionbag.fashionbag_data")
+            local bag = fbd.GetCurrentFashionBag and fbd:GetCurrentFashionBag()
+            if bag then
+                if tonumber(bag.bag_skin) == insID then bag.bag_skin = 0 end
+                if tonumber(bag.helmet_skin) == insID then bag.helmet_skin = 0 end
+            end
+        end)
+    end
+    pcall(M.SyncFashionBagRolewear)
+    -- weapon / vehicle: lepas state lokal
+    if st and (D.GUN_SUB[st] or st == D.MELEE_ID) then M.TakeOffWeaponSkin(insID) end
+    if M.IsVehicleRes(resID) then M.TakeOffVehicle(insID) end
+end
+
+-- ---------- weapon skin equip (parity 1.lua F.equipWeaponSkin) ----------
+function M.EquipWeaponSkin(insID)
+    insID = tonumber(insID)
+    if not insID then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID or resID <= 0 then return false end
+    local wid = M.WeaponIdFromSkin(resID)
+    if not wid or wid <= 0 then wid = D.MELEE_ID end
+    M.EnsureDepotItemValid(insID)
+    -- resource belum ready -> tetap pasang lokal, download di background
+    if not M.DepotResourcesReady(resID) then M.RequestDepotResource(resID) end
+
+    M.DepotInjectArmory(resID, insID)
+    pcall(function()
+        local Arm = require("client.logic.armory.logic_armory")
+        Arm.rsp_list = Arm.rsp_list or { skin_list = {}, install_list = {} }
+        Arm.rsp_list.install_list = Arm.rsp_list.install_list or {}
+        Arm.rsp_list.install_list[wid] = { skin_id = insID }
+        local fbd = require("client.slua.logic.wardrobe.fashionbag.fashionbag_data")
+        if fbd.UpdateCurrentFashionBagWeaponSkin then
+            fbd:UpdateCurrentFashionBagWeaponSkin(wid, insID)
+        end
+    end)
+    pcall(function()
+        local HT = require("client.logic.lobby.hall_theme_utils")
+        local fbd = require("client.slua.logic.wardrobe.fashionbag.fashionbag_data")
+        local bagIdx = fbd.GetFashionBagUseIndex and fbd:GetFashionBagUseIndex() or 0
+        if HT.proc_skin_list_chg then
+            HT.proc_skin_list_chg("weapon_skin", wid, insID, bagIdx, {})
+        end
+    end)
+    pcall(function()
+        local wgl = require("client.slua.logic.wardrobe.logic_wardrobe_gun")
+        if wgl.SetGunID then wgl:SetGunID(wid) end
+        if wgl.UpdateCurrentGunAvatar then wgl:UpdateCurrentGunAvatar(wid, insID) end
+    end)
+    pcall(function()
+        if EventSystem and EVENTTYPE_ARMORY and EVENTID_ARMORY_EQUIP_STAT_CHANGE then
+            EventSystem:postEvent(EVENTTYPE_ARMORY, EVENTID_ARMORY_EQUIP_STAT_CHANGE, resID)
+        end
+        if EventSystem and EVENTTYPE_WARDROBE and EVENTID_WARDROBE_UPDATE_CURRENT_PUT_ON_GUN then
+            EventSystem:postEvent(EVENTTYPE_WARDROBE, EVENTID_WARDROBE_UPDATE_CURRENT_PUT_ON_GUN, resID)
+        end
+    end)
+
+    _G.ActiveSkins = _G.ActiveSkins or {}
+    _G.ActiveSkins[wid] = resID
+    D.wornWeapon = { wid = wid, res = resID, ins = insID }
+    D.logApply = true
+    M.ScheduleLobbyReapply()
+    return true
+end
+
+-- Ambil weapon yang sedang dipegang player lokal (dipakai ApplyLocalPlayerSkins / match).
+function M.GetLocalPlayerController()
+    local pc
+    pcall(function()
+        if slua_GameFrontendHUD and slua_GameFrontendHUD.GetPlayerController then
+            pc = slua_GameFrontendHUD:GetPlayerController()
+        end
+    end)
+    if pc and slua.isValid(pc) then return pc end
+    pcall(function()
+        local GD = require("GameLua.GameCore.Data.GameplayData")
+        pc = GD.GetPlayerController()
+    end)
+    if pc and slua.isValid(pc) then return pc end
+    return nil
+end
+
+function M.TakeOffWeaponSkin(insID)
+    insID = tonumber(insID)
+    local w = D.wornWeapon
+    if w and insID and w.ins ~= insID then return end
+    if w then
+        _G.ActiveSkins = _G.ActiveSkins or {}
+        _G.ActiveSkins[w.wid] = nil
+        _G.ActiveWeaponSkinCache = _G.ActiveWeaponSkinCache or {}
+        _G.ActiveWeaponSkinCache[w.wid] = 0
+        pcall(function()
+            local Arm = require("client.logic.armory.logic_armory")
+            if Arm.rsp_list and Arm.rsp_list.install_list and w.wid then
+                local cur = Arm.rsp_list.install_list[w.wid]
+                if cur and tonumber(cur.skin_id) == (w.ins or -1) then
+                    Arm.rsp_list.install_list[w.wid] = nil
+                end
+            end
+        end)
+        pcall(function()
+            local wgl = require("client.slua.logic.wardrobe.logic_wardrobe_gun")
+            if wgl.UpdateCurrentGunAvatar and w.wid then wgl:UpdateCurrentGunAvatar(w.wid, 0) end
+        end)
+    end
+    D.wornWeapon = nil
+    D.logApply = true
+    M.ScheduleLobbyReapply()
+end
+
+-- ---------- vehicle skin equip (parity 1.lua F.putOnVehicle) ----------
+function M.VehicleSlotCache()
+    local cch = _G.AddOutfitVehicles
+    if not cch then
+        cch = { slots = {} }
+        _G.AddOutfitVehicles = cch
+    end
+    cch.slots = cch.slots or {}
+    return cch
+end
+
+function M.SetLobbyVehicleManual(subType, resID, insID)
+    insID, resID, subType = tonumber(insID), tonumber(resID), tonumber(subType)
+    if not insID then return end
+    _G.AddOutfitLobbyVeh = _G.AddOutfitLobbyVeh or {}
+    _G.AddOutfitLobbyVeh.manual = true
+    _G.AddOutfitLobbyVeh.subType = subType
+    _G.AddOutfitLobbyVeh.resID = resID
+    _G.AddOutfitLobbyVeh.insID = insID
+end
+
+function M.SyncVehicleSlotsToDataMgr()
+    pcall(function()
+        local cch = M.VehicleSlotCache()
+        DataMgr.VehicleSlotList = DataMgr.VehicleSlotList or {}
+        for subType, slots in pairs(cch.slots or {}) do
+            local arr = DataMgr.VehicleSlotList[subType]
+            if not arr then arr = {}; DataMgr.VehicleSlotList[subType] = arr end
+            for k in pairs(arr) do arr[k] = nil end
+            for idx, e in pairs(slots) do
+                if e and tonumber(e.insID) and tonumber(e.insID) > 0 then
+                    arr[tonumber(idx)] = tonumber(e.insID)
+                end
+            end
+        end
+    end)
+end
+
+function M.NotifyVehicleSlotUI()
+    pcall(function()
+        local WRH = require("client.network.Protocol.WardrobeNewHandler")
+        if WRH and WRH.on_depot_modify_combat_vehicle_rsp then
+            WRH.on_depot_modify_combat_vehicle_rsp(0, DataMgr.VehicleSlotList or {})
+        end
+    end)
+end
+
+-- Tulis insID injected ke slot kendaraan (subType -> slot 1). Parity
+-- 1.lua F.modifyInjectedVehicleSlot.
+function M.ModifyInjectedVehicleSlot(insID, slotIndex, equip)
+    insID, slotIndex = tonumber(insID), tonumber(slotIndex)
+    if not insID or not slotIndex then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID then return false end
+    local st = M.VehicleSubType(resID)
+    if not st or st < 900 or st == M.CHASSIS_LIGHT_SUB then return false end
+    local cch = M.VehicleSlotCache()
+    cch.slots[st] = cch.slots[st] or {}
+    if equip then
+        for _, slots in pairs(cch.slots) do
+            for i, e in pairs(slots) do
+                if e and tonumber(e.insID) == insID then slots[i] = nil end
+            end
+        end
+        cch.slots[st][slotIndex] = { resID = resID, insID = insID }
+      else
+        local e = cch.slots[st][slotIndex]
+        if e and tonumber(e.insID) == insID then cch.slots[st][slotIndex] = nil end
+    end
+    -- simpan juga di slot 1 kalau kosong: lobby hanya baca slot pertama
+    if equip and not cch.slots[st][1] then
+        cch.slots[st][1] = { resID = resID, insID = insID }
+    end
+    M.SyncVehicleSlotsToDataMgr()
+    return true
+end
+
+function M.PutOnVehicle(insID)
+    insID = tonumber(insID)
+    if not insID then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID or not M.IsVehicleRes(resID) then
+        M.WriteLog(string.format("[DepotInject] vehicle: not a vehicle skin ins=%d res=%s",
+        insID, tostring(resID)))
+        return false
+    end
+    M.EnsureDepotItemValid(insID)
+    if not M.DepotResourcesReady(resID) then M.RequestDepotResource(resID) end
+    local st = M.VehicleSubType(resID)
+    local item = {
+        res_id = resID, resID = resID,
+        instid = insID, ins_id = insID, insID = insID,
+        expire_ts = 0, expireTS = 0, count = 1,
+    }
+    M.EmitPutOnRsp("vehicle", item, nil, 1, insID, 0)
+    M.ModifyInjectedVehicleSlot(insID, 1, true)
+    M.SetLobbyVehicleManual(st, resID, insID)
+    pcall(function()
+        DataMgr.vehicleSkinInsIDTable = DataMgr.vehicleSkinInsIDTable or {}
+        if st then DataMgr.vehicleSkinInsIDTable[st] = insID end
+        DataMgr.vst_skin = insID
+    end)
+    pcall(function()
+        local TS = require("client.slua.logic.wardrobe.tab_surveillance")
+        if TS and TS.VehicleChange then TS.VehicleChange() end
+    end)
+    pcall(M.NotifyVehicleSlotUI)
+    pcall(M.ApplyVehicleSkinsToPC)
+    D.wornVehicle = { sub = st, res = resID, ins = insID }
+    D.logApply = true
+    M.ScheduleLobbyReapply()
+    return true
+end
+
+function M.TakeOffVehicle(insID)
+    insID = tonumber(insID)
+    local w = D.wornVehicle
+    if not w or (insID and w.ins ~= insID) then return end
+    M.ModifyInjectedVehicleSlot(w.ins, 1, false)
+    D.wornVehicle = nil
+    _G.AddOutfitLobbyVeh = nil
+    pcall(function()
+        if w.sub and DataMgr.vehicleSkinInsIDTable then DataMgr.vehicleSkinInsIDTable[w.sub] = 0 end
+        DataMgr.vst_skin = 0
+    end)
+    pcall(M.NotifyVehicleSlotUI)
+    D.logApply = true
+    M.ScheduleLobbyReapply()
+end
+
+-- Daftar skin kendaraan yang boleh dipakai di match (parity
+-- 1.lua F.getVehicleSkinIds).
+function M.GetVehicleSkinIds()
+    local out, seen = {}, {}
+    local function add(res)
+        res = tonumber(res)
+        if res and res > 0 and not seen[res] then
+            seen[res] = true
+            out[#out + 1] = res
+        end
+    end
+    local cch = M.VehicleSlotCache()
+    for _, slots in pairs(cch.slots or {}) do
+        for _, e in pairs(slots) do
+            if e and tonumber(e.resID) then add(e.resID) end
+        end
+    end
+    for res in pairs(D.resToIns) do
+        if M.IsVehicleRes(res) then add(res) end
+    end
+    return out
+end
+
+-- Parity 1.lua F.buildVehVst
+function M.BuildVehVst(skinIds)
+    local bySub = {}
+    for _, skinId in ipairs(skinIds or {}) do
+        local subType = M.VehicleSubType(skinId) or 961
+        bySub[subType] = bySub[subType] or {}
+        bySub[subType][#bySub[subType] + 1] = skinId
+    end
+    return bySub
+end
+
+-- Parity 1.lua F.applyVehicleSkinsToPC: daftarkan skin injected ke PC
+-- supaya muncul di daftar skin kendaraan lobby + match.
+function M.ApplyVehicleSkinsToPC(pc)
+    pc = pc or M.GetLocalPlayerController()
+    if not slua.isValid(pc) then return false end
+    local skinIds = M.GetVehicleSkinIds()
+    if #skinIds == 0 then return false end
+    local vst = M.BuildVehVst(skinIds)
+    local avatarList, avatarSkinList = {}, {}
+    for _, skinList in pairs(vst) do
+        local itemArray = {}
+        for _, resid in ipairs(skinList) do
+            if resid and resid > 0 then
+                itemArray[#itemArray + 1] = { ItemTableID = resid, Count = 1 }
+                avatarList[#avatarList + 1] = { ItemTableID = resid, Count = 1 }
+            end
+        end
+        if #itemArray > 0 then
+            avatarSkinList[#avatarSkinList + 1] = { Items = itemArray }
+        end
+    end
+    pcall(function() if pc.bEnableFuzzyAvatarOnClient ~= nil then pc.bEnableFuzzyAvatarOnClient = false end end)
+    local w = D.wornVehicle
+    pcall(function() pc.ShowVehicleSkin = (w and w.res) or skinIds[1] end)
+    if #avatarList > 0 then
+        pcall(function()
+            pc.InitialVehicleAvatarList = avatarList
+            if pc.InitVehicleAvatarList then pc:InitVehicleAvatarList() end
+        end)
+    end
+    if #avatarSkinList > 0 then
+        pcall(function()
+            pc.InitialVehicleAvatarSkinList = avatarSkinList
+            if pc.InitVehicleAvatarSkinList then pc:InitVehicleAvatarSkinList() end
+        end)
+    end
+    pcall(function()
+        local UAvatarUtils = import("AvatarUtils")
+        for _, skinId in ipairs(skinIds) do
+            local shapeType
+            pcall(function() shapeType = UAvatarUtils.GetVehicleShapeBySkinID(skinId) end)
+            if shapeType and shapeType >= 0 then
+                if pc.VehicleAvatarList then pcall(function() pc.VehicleAvatarList:Add(shapeType, skinId) end) end
+                if pc.VehicleAvatarSkinList then
+                    local entry = pc.VehicleAvatarSkinList:Get(shapeType)
+                    if entry and entry.SkinList then
+                        pcall(function() entry.SkinList:Add(skinId) end)
+                    end
+                end
+            end
+        end
+    end)
+    return true
+end
+
+-- ---------- merge helper (dipakai hook UI/PC) ----------
+-- Parity 1.lua F.mergeInjectedArmorySkins: daftar skin weapon injected
+-- masuk ke rsp_list armory supaya muncul di UI armory.
+function M.MergeInjectedArmorySkins()
+    if _G.ZenkoDepotInjectBusy then return false end
+    local any = false
+    pcall(function()
+        local Arm = require("client.logic.armory.logic_armory")
+        Arm.rsp_list = Arm.rsp_list or { skin_list = {}, install_list = {} }
+        Arm.rsp_list.skin_list = Arm.rsp_list.skin_list or {}
+        for res, ins in pairs(D.resToIns) do
+            res = tonumber(res)
+            if res and M.IsWeaponSkinRes(res) then
+                local wid = M.WeaponIdFromSkin(res)
+                if wid then
+                    Arm.rsp_list.skin_list[wid] = Arm.rsp_list.skin_list[wid] or {}
+                    Arm.rsp_list.skin_list[wid][res] = { is_open = 1 }
+                    Arm.WardrobeInsList = Arm.WardrobeInsList or {}
+                    Arm.WardrobeInsList[res] = ins
+                    any = true
+                end
+            end
+        end
+    end)
+    return any
+end
+
+-- Parity 1.lua F.mergeInjectedIntoVehicleSlotList: sisipkan slot kendaraan
+-- injected ke list yang dikirim server (server tak tahu item kita).
+function M.MergeInjectedIntoVehicleSlotList(serverList)
+    serverList = serverList or {}
+    local cch = M.VehicleSlotCache()
+    for subType, slots in pairs(cch.slots or {}) do
+        subType = tonumber(subType)
+        if subType and type(slots) == "table" then
+            local arr = serverList[subType]
+            if not arr then arr = {}; serverList[subType] = arr end
+            for idx, e in pairs(slots) do
+                idx = tonumber(idx)
+                local insID = e and tonumber(e.insID)
+                if idx and insID and insID > 0 and M.IsInjectedIns(insID) then
+                    arr[idx] = insID
+                end
+            end
+        end
+    end
+    return serverList
+end
+
+-- Parity 1.lua F.mergeVstIntoPlayerInfo: vst_in_battle + vst_skin
+function M.MergeVstIntoPlayerInfo(playerInfo)
+    if not playerInfo then return false end
+    local skinIds = M.GetVehicleSkinIds()
+    if #skinIds == 0 then return false end
+    local vst = M.BuildVehVst(skinIds)
+    if not next(vst) then return false end
+    playerInfo.vst_in_battle = playerInfo.vst_in_battle or {}
+    for subType, list in pairs(vst) do
+        playerInfo.vst_in_battle[subType] = list
+    end
+    local w = D.wornVehicle
+    local first = w and w.res
+    if not first then
+        local list = next(vst)
+        first = list and list[1]
+    end
+    if first and first > 0 then playerInfo.vst_skin = first end
+    return true
+end
+
+-- ---------- dispatch wear ----------
+function M.WearDepotItem(insID)
+    insID = tonumber(insID)
+    if not insID or insID <= 0 then return false end
+    local resID = M.DepotResolveRes(insID)
+    if not resID or resID <= 0 then
+        M.WriteLog(string.format("[DepotInject] wear: ins=%d unresolved res", insID))
+        return false
+    end
+    local st = M.ItemSubType(resID)
+    if not st then
+        local d = DepotHallItem(insID)
+        st = d and tonumber(d.itemSubType)
+    end
+    if not st then
+        M.WriteLog(string.format("[DepotInject] wear: ins=%d res=%d no ItemSubType (Item config?)",
+        insID, resID))
+        return false
+    end
+
+    if st == D.GLOVES_SUB then return M.PutOnGloves(insID) end
+    if st == D.OUTFIT_SUB then
+        -- Parity 1.lua: OUTFIT_SUB tab==TAB_CLOTHES -> rolewear (tshirt), sisanya suit.
+        -- Tab 0 = config belum ke-load -> anggap suit (tab 0 != TAB_CLOTHES).
+        if M.IsTshirtRes(resID) then
+            local r = M.PutOnRoleWear(insID)
+            if not r then
+                M.WriteLog(string.format("[DepotInject] PutOnRoleWear FAIL ins=%d res=%d tab=%s",
+                insID, resID, tostring(M.WardrobeTabOf(resID))))
+            end
+            return r
+        end
+        local r = M.PutOnOutfit(insID)
+        if not r then
+            M.WriteLog(string.format("[DepotInject] PutOnOutfit FAIL ins=%d res=%d tab=%s",
+            insID, resID, tostring(M.WardrobeTabOf(resID))))
+        end
+        return r
+    end
+    if st == D.HAT_SUB or D.HAT_SUBS[st] then return M.PutOnHat(insID) end
+    if D.FACE_SUBS[st] then return M.PutOnFaceAccessory(insID) end
+    if D.BODY_SUBS[st] or D.HELMET_SUBS[st] then return M.PutOnRoleWear(insID) end
+
+    if D.GUN_SUB[st] or st == D.MELEE_ID then
+        return M.EquipWeaponSkin(insID)
+    end
+    if M.IsVehicleRes(resID) then return M.PutOnVehicle(insID) end
+    M.WriteLog(string.format("[DepotInject] wear: ins=%d res=%d unhandled subtype=%s", insID, resID, tostring(st)))
+    return false
+end
+
+-- API publik: pakai resID (mis. dari OutfitList) -> wear
+function M.WearOutfitRes(resID)
+    resID = tonumber(resID)
+    if not resID then return false end
+    local insID = D.resToIns[resID]
+    if not insID then
+        insID = M.DepotInsIdFor(resID)
+        local entity = M.GetDepotEntity()
+        if insID and entity then
+            M.DepotInjectOne(entity, resID, insID)
+            insID = D.resToIns[resID] or insID
+        end
+    end
+    if not insID then return false end
+    return M.WearDepotItem(insID)
+end
+
+-- ---------- hooks ----------
+-- Fallback row kalau DepotHallItem kosong (entity belum punya data / entity beda objek).
+-- Tanpa fallback ini PutOn* return false -> request diteruskan ke server -> toast "Expired".
+function M.DepotItemRow(insID, resID)
+    insID = tonumber(insID)
+    local d = DepotHallItem(insID)
+    resID = tonumber(resID) or tonumber(d and (d.resID or d.res_id)) or D.insToRes[insID or 0]
+    if d then return d, resID end
+    D.rows = D.rows or {}
+    local cached = insID and D.rows[insID]
+    if cached then return cached, resID end
+    if not resID then return nil, nil end
+    return {
+        instid = tonumber(insID), insID = tonumber(insID),
+        res_id = resID, resID = resID,
+        itemSubType = M.ItemSubType(resID),
+        count = 1, color = 0, pattern = 0,
+        expire_ts = 0, expireTS = 0, valid_hours = 0,
+    }, resID
+end
+
+function M.InstallDepotHooks()
+    -- Re-callable: modul game bisa di-require belakangan, jadi hook harus bisa dipasang ulang.
+    -- Tiap blok punya guard sendiri (_Zenko*Hooked) supaya tidak double-wrap.
+    -- 1. Inject saat depot entity selesai init
+    pcall(function()
+        local WDE = require("client.slua.logic.wardrobe.WardrobeDataEntity")
+        if WDE and not WDE._ZenkoInjectHooked then
+            local orig = WDE.InitData
+            if type(orig) ~= "function" then return end
+            WDE._ZenkoInjectHooked = true
+            WDE.InitData = function(self, pkg)
+                orig(self, pkg)
+                pcall(function()
+                    if M.DepotInjectAll(self) then M.ScheduleDepotRefresh() end
+                end)
+            end
+        end
+    end)
+
+    -- 2. wardrobe_data: bacakan item injected
+    pcall(function()
+        local wd = require("client.slua.logic.wardrobe.wardrobe_data")
+        if wd and not wd._ZenkoGetHooked then
+            local wrapped = 0
+            local function wrapGet(name)
+                local o = wd[name]
+                if not o then return end
+                wrapped = wrapped + 1
+                wd[name] = function(self, insID, ...)
+                    insID = tonumber(insID)
+                    local r
+                    if insID and M.IsInjectedIns(insID) then
+                        local e = DepDataCenter()
+                        if e and e.GetDataByInsID then r = e:GetDataByInsID(insID) end
+                        -- fallback: entity lain / data belum sinkron -> pakai row cache inject
+                        if not r and D.rows then r = D.rows[insID] end
+                    end
+                    if not r then r = o(self, insID, ...) end
+                    if r and (M.IsInjectedIns(insID) or M.IsInjectedRes(r.resID or r.res_id)) then
+                        r.expire_ts = 0
+                        if r.expireTS ~= nil then r.expireTS = 0 end
+                        if r.valid_hours ~= nil then r.valid_hours = 0 end
+                    end
+                    return r
+                end
+            end
+            wrapGet("GetHallDepotItemDataByInsID")
+            wrapGet("GetValidHallDepotItemDataByInsID")
+            local function wrapBool(name)
+                local o = wd[name]
+                if not o then return end
+                wd[name] = function(self, id, ...)
+                    id = tonumber(id)
+                    if id and (M.IsInjectedRes(id) or M.IsInjectedIns(id)) then return true end
+                    return o(self, id, ...)
+                end
+            end
+            wrapBool("HasItem")
+            wrapBool("HasValidItem")
+            wrapBool("CheckHasPermanentItem")
+            -- Baru tandai terpasang kalau memang ada method yang kena wrap;
+            -- kalau modul belum lengkap, biarkan watchdog mencoba lagi.
+            if wrapped > 0 then wd._ZenkoGetHooked = true end
+        end
+    end)
+
+    -- 3. logic_wardrobe_new: filter page + insID lookup
+    pcall(function()
+        local wl = require("client.slua.logic.wardrobe.logic_wardrobe_new")
+        if wl and not wl._ZenkoFilterHooked then
+            wl._ZenkoFilterHooked = true
+            local o1 = wl.IsValidCurrentPageItem
+            if o1 then
+                wl.IsValidCurrentPageItem = function(self, mainTab, subTab, v, t)
+                    if v and M.IsInjectedRes(v.resID or v.res_id) then
+                        local resID = tonumber(v.resID or v.res_id)
+                        -- Sub-tab item = field subTabType dari data, fallback WardrobeTab config
+                        -- (sama seperti 1.lua; jangan hardcode nomor subTab, bisa beda per item).
+                        local itemTab = tonumber(v.subTabType) or M.WardrobeTabOf(resID)
+                        if itemTab and itemTab == subTab then
+                            if mainTab == 1 or mainTab == 6 then return true end
+                            if mainTab == 5 and M.IsHallThemeRes and M.IsHallThemeRes(resID) then
+                                return true
+                            end
+                        end
+                    end
+                    return o1(self, mainTab, subTab, v, t)
+                end
+            end
+            local o2 = wl.IsCanUse
+            if o2 then
+                wl.IsCanUse = function(self, resId)
+                    if M.IsInjectedRes(resId) then return true end
+                    return o2(self, resId)
+                end
+            end
+            local o3 = wl.IsCharacterUse
+            if o3 then
+                wl.IsCharacterUse = function(self, resId)
+                    if M.IsInjectedRes(resId) then return true end
+                    return o3(self, resId)
+                end
+            end
+            local o4 = wl.GetWardrobeInsIdByResId
+            if o4 then
+                wl.GetWardrobeInsIdByResId = function(self, resid)
+                    resid = tonumber(resid)
+                    if resid and M.IsInjectedRes(resid) then return D.resToIns[resid] end
+                    return o4(self, resid)
+                end
+            end
+        end
+    end)
+
+    -- 3b. KLIK EQUIP DI UI: logic_wardrobe_new.wardrobe_puton_req / wardrobe_puton_data_req
+    --      (jalur inilah yang dipakai tombol equip wardrobe, bukan send_depot_put_on_req)
+    pcall(function()
+        local wl = require("client.slua.logic.wardrobe.logic_wardrobe_new")
+        if wl and not wl._ZenkoPutOnReqWrapped then
+            local oReq = wl.wardrobe_puton_req
+            if oReq then
+                local oData = wl.wardrobe_puton_data_req
+                wl._ZenkoPutOnReqWrapped = true
+                wl._ZenkoPutOnReqHooked = true
+                wl.wardrobe_puton_req = function(self, insID, extra)
+                    insID = tonumber(insID)
+                    if insID then
+                        M.EnsureDepotItemValid(insID)
+                        -- Inject yang tak dikenal (D.insToRes kosong) tetap ditangani:
+                        -- kalau wear gagal pun, item injected TIDAK boleh diteruskan ke server
+                        -- (server tolak -> toast "Expired"). Ditelan + log.
+                        if M.IsInjectedIns(insID) then
+                            local okWear = M.WearDepotItem(insID)
+                            if not okWear then
+                                M.WriteLog(string.format("[DepotInject] puton_req wear FAIL ins=%d res=%s",
+                                insID, tostring(D.insToRes[insID])))
+                            end
+                            return
+                        end
+                        local hall = DepotHallItem(insID)
+                        local hallRes = hall and tonumber(hall.resID or hall.res_id)
+                        if hallRes and M.IsInjectedRes(hallRes) then
+                            D.insToRes[insID] = hallRes
+                            D.resToIns[hallRes] = insID
+                            M.WearDepotItem(insID)
+                            return
+                        end
+                    end
+                    return oReq(self, insID, extra)
+                end
+                if oData then
+                    wl._ZenkoPutOnDataWrapped = true
+                    wl.wardrobe_puton_data_req = function(self, itemData)
+                        if type(itemData) == "table" then
+                            local insID = tonumber(itemData.ins_id or itemData.insID or itemData.instid)
+                            local resID = tonumber(itemData.res_id or itemData.resID)
+                            -- buang field expire dari itemData supaya UI tidak tampilkan "Expired"
+                            itemData.expire_ts = 0
+                            itemData.expireTS = 0
+                            itemData.expireTs = 0
+                            if itemData.valid_hours ~= nil then itemData.valid_hours = 0 end
+                            if itemData.validHours ~= nil then itemData.validHours = 0 end
+                            itemData.expire_time = nil
+                            itemData.expireTime = nil
+                            itemData.expiredDate = nil
+                            M.EnsureDepotItemValid(insID)
+                            local injected = (insID and M.IsInjectedIns(insID)) or (resID and M.IsInjectedRes(resID))
+                            if injected then
+                                if not insID and resID then insID = D.resToIns[resID] end
+                                if insID then
+                                    if not M.WearDepotItem(insID) then
+                                        M.WriteLog(string.format("[DepotInject] puton_data wear FAIL ins=%s res=%s",
+                                        tostring(insID), tostring(resID)))
+                                    end
+                                end
+                                return
+                            end
+                        end
+                        return oData(self, itemData)
+                    end
+                end
+            end
+        end
+    end)
+
+    -- 3c. Gate validitas: DataMgr.IsValidTime -> selalu valid (sumber utama note "Expired")
+    pcall(function()
+        if DataMgr and not DataMgr._ZenkoExpireHooked then
+            DataMgr._ZenkoExpireHooked = true
+            local oValid = DataMgr.IsValidTime
+            DataMgr.IsValidTime = function(expireTS)
+                if expireTS == nil or tonumber(expireTS) == 0 then return true end
+                if oValid and oValid(expireTS) then return true end
+                local inMatch = false
+                pcall(function()
+                    inMatch = GameStatus and GameStatus.IsInFightingStatus
+                    and GameStatus.IsInFightingStatus()
+                end)
+                if not inMatch then return true end
+                return false
+            end
+        end
+    end)
+
+    -- 3d. Validasi item di avatar component (biar outfit injected tidak dianggap invalid)
+    pcall(function()
+        local comp = require("GameLua.Mod.Library.GamePlay.Avatar.Component.CharacterAvatarComponent")
+        if comp and comp.CheckItemValid and not comp._ZenkoValidHooked then
+            comp._ZenkoValidHooked = true
+            local o = comp.CheckItemValid
+            comp.CheckItemValid = function(self, resID)
+                if M.IsInjectedRes(resID) then return true end
+                return o(self, resID)
+            end
+        end
+    end)
+
+    -- 3e. Klik item wardrobe: nolkan expire di itemData sebelum UI proses
+    pcall(function()
+        local function wrapClick(classMod, key)
+            if not classMod or not classMod[key] or classMod["_ZenkoWrap_" .. key] then return end
+            classMod["_ZenkoWrap_" .. key] = true
+            local orig = classMod[key]
+            classMod[key] = function(self, widget, index)
+                pcall(function()
+                    local g = self.LoopScrollGrid_Normal
+                    local itemData = g and g:GetItemData(index)
+                    if type(itemData) == "table" then
+                        local insID = tonumber(itemData.ins_id or itemData.insID)
+                        itemData.expire_ts = 0
+                        itemData.expireTS = 0
+                        itemData.expireTs = 0
+                        if itemData.valid_hours ~= nil then itemData.valid_hours = 0 end
+                        itemData.expire_time = nil
+                        itemData.expireTime = nil
+                        if insID then M.EnsureDepotItemValid(insID) end
+                    end
+                end)
+                return orig(self, widget, index)
+            end
+        end
+        wrapClick(require("client.slua.umg.Wardrobe.subtab_avatar"), "OnClickItem")
+        wrapClick(require("client.slua.umg.Wardrobe.subtab_avatar"), "ClickAvatarItem")
+        wrapClick(require("client.slua.umg.Wardrobe.subtab_suit"), "OnClickItem")
+        wrapClick(require("client.slua.umg.Wardrobe.subtab_bag"), "OnClickItem")
+    end)
+
+    -- 4. WardRobeHandler: intercept put_on / put_down
+    pcall(function()
+        local WRH = require("client.network.Protocol.WardRobeHandler")
+        if WRH and not WRH._ZenkoPutHooked then
+            WRH._ZenkoPutHooked = true
+            local o = WRH.send_depot_put_on_req
+            if o then
+                WRH.send_depot_put_on_req = function(insID, extra)
+                    insID = tonumber(insID)
+                    if insID then
+                        -- Item injected tidak boleh pernah sampai ke server (server tolak -> "Expired").
+                        local injected = M.IsInjectedIns(insID)
+                        if not injected then
+                            local hall = DepotHallItem(insID)
+                            local hallRes = hall and tonumber(hall.resID or hall.res_id)
+                            if hallRes and M.IsInjectedRes(hallRes) then
+                                D.insToRes[insID] = hallRes
+                                D.resToIns[hallRes] = insID
+                                injected = true
+                            end
+                        end
+                        if injected then
+                            if not M.WearDepotItem(insID) then
+                                M.WriteLog(string.format("[DepotInject] put_on_req wear FAIL ins=%d res=%s",
+                                insID, tostring(M.DepotResolveRes(insID))))
+                            end
+                            return
+                        end
+                    end
+                    return o(insID, extra)
+                end
+            end
+            local od = WRH.send_depot_put_down_req
+            if od then
+                WRH.send_depot_put_down_req = function(insID)
+                    if M.IsInjectedIns(tonumber(insID)) then
+                        M.TakeOffInjected(insID)
+                        return
+                    end
+                    return od(insID)
+                end
+            end
+            local ob = WRH.send_depot_batch_put_down_req
+            if ob then
+                WRH.send_depot_batch_put_down_req = function(instid_list)
+                    local rest = {}
+                    for _, id in ipairs(instid_list or {}) do
+                        if M.IsInjectedIns(tonumber(id)) then
+                            M.TakeOffInjected(id)
+                          else
+                            rest[#rest + 1] = id
+                        end
+                    end
+                    if #rest > 0 then return ob(rest) end
+                end
+            end
+        end
+    end)
+
+    -- 5. Armory: install weapon skin dari item injected
+    pcall(function()
+        local Arm = require("client.logic.armory.logic_armory")
+        if Arm and not Arm._ZenkoArmoryHooked then
+            Arm._ZenkoArmoryHooked = true
+            local oi = Arm.install_weapon_skin
+            if oi then
+                Arm.install_weapon_skin = function(cd, wid, ins)
+                    ins = tonumber(ins)
+                    if M.IsInjectedIns(ins) then
+                        M.EquipWeaponSkin(ins)
+                        return
+                    end
+                    return oi(cd, wid, ins)
+                end
+            end
+            -- server armory skin list -> sisipkan skin weapon hasil inject
+            local og = Arm.get_weapon_skin_list_rsp
+            if og then
+                Arm.get_weapon_skin_list_rsp = function(a, b, c, d)
+                    og(a, b, c, d)
+                    pcall(M.MergeInjectedArmorySkins)
+                end
+            end
+        end
+    end)
+
+    -- 5b. ArmoryHandler: request install weapon skin dari item injected
+    --     tidak boleh ke server (server tolak -> toast "Expired")
+    pcall(function()
+        local AH = require("client.network.Protocol.ArmoryHandler")
+        if AH and AH.send_install_weapon_skin and not AH._ZenkoArmorySendHooked then
+            AH._ZenkoArmorySendHooked = true
+            local o = AH.send_install_weapon_skin
+            AH.send_install_weapon_skin = function(cd, wid, ins)
+                ins = tonumber(ins)
+                if M.IsInjectedIns(ins) then
+                    local res = D.insToRes[ins]
+                    local w = tonumber(M.WeaponIdFromSkin(res) or wid)
+                    M.EquipWeaponSkin(ins)
+                    pcall(function()
+                        local wgl = require("client.slua.logic.wardrobe.logic_wardrobe_gun")
+                        if wgl and wgl.UpdateCurrentGunAvatar then wgl:UpdateCurrentGunAvatar(w, ins) end
+                    end)
+                    return
+                end
+                return o(cd, wid, ins)
+            end
+        end
+    end)
+
+    -- 5c. logic_wardrobe_gun: GetSkinIdByWeaponID -> insID injected
+    pcall(function()
+        local wgl = require("client.slua.logic.wardrobe.logic_wardrobe_gun")
+        if wgl and wgl.GetSkinIdByWeaponID and not wgl._ZenkoGunSkinHooked then
+            wgl._ZenkoGunSkinHooked = true
+            local o = wgl.GetSkinIdByWeaponID
+            wgl.GetSkinIdByWeaponID = function(self, wid)
+                local w = D.wornWeapon
+                if w and tonumber(w.wid) == tonumber(wid) and w.ins then return w.ins end
+                pcall(function()
+                    local Arm = require("client.logic.armory.logic_armory")
+                    local e = Arm.rsp_list and Arm.rsp_list.install_list and Arm.rsp_list.install_list[wid]
+                    local sid = e and tonumber(e.skin_id)
+                    if sid and M.IsInjectedIns(sid) then
+                        D.weaponInsByWid = D.weaponInsByWid or {}
+                        D.weaponInsByWid[tonumber(wid)] = sid
+                        return sid
+                    end
+                end)
+                local cached = D.weaponInsByWid and D.weaponInsByWid[tonumber(wid)]
+                if cached then return cached end
+                return o(self, wid)
+            end
+        end
+    end)
+
+    -- 5d. Vehicle: slot kendaraan + daftar skin kendaraan untuk PC/UI
+    pcall(function()
+        local WNH = require("client.network.Protocol.WardrobeNewHandler")
+        if WNH and not WNH._ZenkoVehicleHooked then
+            WNH._ZenkoVehicleHooked = true
+            local oMod = WNH.send_depot_modify_combat_vehicle_req
+            if oMod then
+                WNH.send_depot_modify_combat_vehicle_req = function(instid, slot_index, ope_type)
+                    instid = tonumber(instid)
+                    if instid and M.IsInjectedIns(instid) then
+                        M.ModifyInjectedVehicleSlot(instid, slot_index, ope_type == true)
+                        pcall(M.NotifyVehicleSlotUI)
+                        return
+                    end
+                    return oMod(instid, slot_index, ope_type)
+                end
+            end
+            local oRsp = WNH.on_depot_modify_combat_vehicle_rsp
+            if oRsp then
+                WNH.on_depot_modify_combat_vehicle_rsp = function(err_code, knapsack_vst)
+                    pcall(M.MergeInjectedIntoVehicleSlotList, knapsack_vst)
+                    oRsp(err_code, knapsack_vst)
+                    pcall(M.SyncVehicleSlotsToDataMgr)
+                end
+            end
+        end
+    end)
+
+    pcall(function()
+        local WV = require("client.slua.umg.Wardrobe.subtab_vehicles")
+        if WV and WV.ClickItem and not WV._ZenkoVehClickHooked then
+            WV._ZenkoVehClickHooked = true
+            local oClick = WV.ClickItem
+            WV.ClickItem = function(self, vehicleSkin, bForceUsing)
+                pcall(function()
+                    if type(vehicleSkin) == "table" then
+                        local res = tonumber(vehicleSkin.res_id or vehicleSkin.resID)
+                        if res and M.IsInjectedRes(res) then
+                            vehicleSkin.expireTS = 0
+                            vehicleSkin.expire_ts = 0
+                        end
+                    end
+                end)
+                return oClick(self, vehicleSkin, bForceUsing)
+            end
+        end
+    end)
+
+    pcall(function()
+        local UAU = require("GameLua.Activity.Commercialize.GamePlay.CommerAvatarDataUtil")
+        if UAU and UAU._FillVehicleSkinList and not UAU._ZenkoFillVehHooked then
+            UAU._ZenkoFillVehHooked = true
+            local o = UAU._FillVehicleSkinList
+            UAU._FillVehicleSkinList = function(self, playerInfo, uPlayerController)
+                pcall(M.MergeVstIntoPlayerInfo, playerInfo)
+                return o(self, playerInfo, uPlayerController)
+            end
+        end
+    end)
+
+    pcall(function()
+        local VUI = require("GameLua.Mod.BaseMod.Client.InGameUI.VehicleControl.VehicleSkinItem")
+        local impl = VUI and VUI.__inner_impl
+        if impl and impl.OnClickSkinButton and not impl._ZenkoVehSkinClickHooked then
+            impl._ZenkoVehSkinClickHooked = true
+            local oClick = impl.OnClickSkinButton
+            impl.OnClickSkinButton = function(self)
+                local resID = tonumber(self and self.resID)
+                if resID and resID > 0 and M.IsVehicleRes(resID) and M.IsInjectedRes(resID) then
+                    local ins = D.resToIns[resID]
+                    if ins then
+                        M.DepotInjectOne(M.GetDepotEntity(), resID, ins)
+                        M.PutOnVehicle(ins)
+                        M.ApplyVehicleSkinsToPC()
+                    end
+                    return
+                end
+                return oClick(self)
+            end
+        end
+    end)
+
+    -- Diagnostik: laporkan modul mana yang sudah kena hook; log ulang kalau status berubah
+    pcall(function()
+        local names = {}
+        local function st(name, mod, flag)
+            names[#names + 1] = name .. "=" .. ((mod and mod[flag]) and "1" or "0")
+        end
+        local ok1, WDE = pcall(require, "client.slua.logic.wardrobe.WardrobeDataEntity")
+        st("WDE", ok1 and WDE or nil, "_ZenkoInjectHooked")
+        -- jelaskan kenapa WDE tidak ke-hook (require gagal vs InitData bukan fungsi)
+        if not D.wdeWarned then
+            if not ok1 then
+                D.wdeWarned = true
+                M.WriteLog("[DepotInject] WDE require ERR: " .. tostring(WDE))
+              elseif not WDE then
+                D.wdeWarned = true
+                M.WriteLog("[DepotInject] WDE require -> nil (modul belum di-load)")
+              elseif type(WDE.InitData) ~= "function" then
+                D.wdeWarned = true
+                M.WriteLog("[DepotInject] WDE.InitData bukan function: " .. type(WDE.InitData))
+            end
+        end
+        local ok2, wd = pcall(require, "client.slua.logic.wardrobe.wardrobe_data")
+        st("wd", ok2 and wd or nil, "_ZenkoGetHooked")
+        local ok3, wl = pcall(require, "client.slua.logic.wardrobe.logic_wardrobe_new")
+        st("wl", ok3 and wl or nil, "_ZenkoPutOnReqHooked")
+        local ok4, WRH = pcall(require, "client.network.Protocol.WardRobeHandler")
+        st("WRH", ok4 and WRH or nil, "_ZenkoPutHooked")
+        local sig = table.concat(names, " ")
+        if D.hookSig ~= sig then
+            D.hookSig = sig
+            M.WriteLog("[DepotInject] hooks: " .. sig)
+        end
+    end)
+end
+
+function M.InitDepotInject()
+    M.InstallDepotHooks()
+    local entity = M.GetDepotEntity()
+    if entity then
+        if M.DepotInjectAll(entity) then M.ScheduleDepotRefresh() end
+    end
+    M.DepotLater(1.5, function() pcall(M.DepotSelfCheck) end)
+end
+
+-- Diagnostik: apakah UI benar-benar melihat baris hasil inject.
+-- Log ini yang menentukan titik gagal berikutnya (list kosong vs expire vs resource).
+function M.DepotSelfCheck()
+    local out = {}
+    local list = M.BuildDepotItemList()
+    out[#out + 1] = string.format("list=%d outfits=%d bags=%d helmets=%d outfitMod=%s",
+    #list, #(_G.OutfitList or {}), #(_G.BagList or {}), #(_G.HelmetList or {}),
+    _G.ZenkoConfig and tostring(_G.ZenkoConfig.EnableOutfit) or "?")
+    local entity = M.GetDepotEntity()
+    out[#out + 1] = string.format("entity=%s bInit=%s dataCount=%s",
+    tostring(entity ~= nil),
+    tostring(entity and entity.bInit),
+    tostring(entity and (entity._DataCount or (entity._data and #entity._data))))
+    local wd
+    pcall(function() wd = require("client.slua.logic.wardrobe.wardrobe_data") end)
+    out[#out + 1] = "wardrobe_data=" .. tostring(wd ~= nil)
+    local shown = 0
+    for _, resID in ipairs(list) do
+        local insID = D.resToIns[resID]
+        if insID and shown < 3 then
+            shown = shown + 1
+            local hall = DepotHallItem(insID)
+            local valid
+            pcall(function()
+                if wd and wd.GetValidHallDepotItemDataByInsID then
+                    valid = wd:GetValidHallDepotItemDataByInsID(insID)
+                end
+            end)
+            out[#out + 1] = string.format("res=%d ins=%d hall=%s valid=%s exp=%s/%s st=%s",
+            resID, insID, tostring(hall ~= nil), tostring(valid ~= nil),
+            tostring(hall and (hall.expire_ts or hall.expireTS)),
+            tostring(hall and hall.expireTS),
+            tostring(M.ItemSubType(resID)))
+        end
+    end
+    local isValid
+    pcall(function() isValid = DataMgr and DataMgr.IsValidTime and DataMgr.IsValidTime(0) end)
+    out[#out + 1] = "IsValidTime(0)=" .. tostring(isValid)
+    M.WriteLog("[DepotDiag] " .. table.concat(out, " | "))
+end
+
+-- Retry inject kalau entity baru siap setelah hook dipasang
+function M.DepotWatchdog()
+    if D.watchCooldown and os.clock() < D.watchCooldown then return end
+    -- Modul game sering baru di-require setelah lobby siap -> pasang ulang hook yang belum kena.
+    if D.hookRetryCooldown == nil or os.clock() >= D.hookRetryCooldown then
+        D.hookRetryCooldown = os.clock() + 1.5
+        pcall(M.InstallDepotHooks)
+    end
+    local entity = M.GetDepotEntity()
+    if not entity then
+        D.watchCooldown = os.clock() + 1.0
+        return
+    end
+    local items = M.BuildDepotItemList()
+    local missing = 0
+    for i, resID in ipairs(items) do
+        if not D.resToIns[resID] then missing = missing + 1 end
+    end
+    if missing == 0 then
+        D.watchCooldown = os.clock() + 2.0
+        return
+    end
+    if missing == #items then
+        if M.DepotInjectAll(entity) then M.ScheduleDepotRefresh() end
+      else
+        -- sebagian ada: inject ulang yang hilang
+        for i, resID in ipairs(items) do
+            if not D.resToIns[resID] then
+                M.DepotInjectOne(entity, resID, D.INS_BASE + i)
+            end
+        end
+        M.ScheduleDepotRefresh()
+    end
+    D.watchCooldown = os.clock() + 2.0
 end
 
 function M.GetSkinSpecificId(avatarid, attachName)
@@ -76,15 +2194,30 @@ end
 function M.BuildSkinMaps()
     _G.WeaponSkinList = {}
     _G.SkinAttachmentMap = {}
-    local weaponGroups = {}
+    local weaponGroups, seen = {}, {}
+    -- Basis: daftar statis 251 resID weapon (1.lua) supaya menu & depot tidak
+    -- bergantung penuh pada SkinData.dat.
+    for _, id in ipairs(M.WEAPON_RES_IDS or {}) do
+        local weaponBaseId = M.DetermineWeaponBaseId(id)
+        if weaponBaseId and not seen[id] then
+            seen[id] = true
+            weaponGroups[weaponBaseId] = weaponGroups[weaponBaseId] or {}
+            table.insert(weaponGroups[weaponBaseId], id)
+        end
+    end
     for skinId, skinInfo in pairs(M.SkinData) do
         local weaponBaseId = M.DetermineWeaponBaseId(skinId)
-        if weaponBaseId then
-            if not weaponGroups[weaponBaseId] then weaponGroups[weaponBaseId] = {} end
-            table.insert(weaponGroups[weaponBaseId], skinId)
+        if weaponBaseId and type(skinInfo) == "table" then
+            if not seen[skinId] then
+                seen[skinId] = true
+                weaponGroups[weaponBaseId] = weaponGroups[weaponBaseId] or {}
+                table.insert(weaponGroups[weaponBaseId], skinId)
+            end
             _G.SkinAttachmentMap[skinId] = {}
-            for attachName, attachId in pairs(skinInfo.attachments) do
-                _G.SkinAttachmentMap[skinId][attachName] = attachId
+            if type(skinInfo.attachments) == "table" then
+                for attachName, attachId in pairs(skinInfo.attachments) do
+                    _G.SkinAttachmentMap[skinId][attachName] = attachId
+                end
             end
         end
     end
@@ -92,6 +2225,78 @@ function M.BuildSkinMaps()
         table.sort(skins)
         _G.WeaponSkinList[weaponId] = skins
     end
+end
+
+-- Nama weapon (baseID) - sumber: 1.lua ItemDatabase
+local WEAPON_NAMES = {
+    [101001] = "AKM", [101003] = "SCAR-L", [101004] = "M416",
+    [101005] = "Groza", [101006] = "AUG", [101007] = "QBZ",
+    [101008] = "M762", [101009] = "Mk47 Mutant", [101010] = "G36C",
+    [101012] = "Honey Badger", [101100] = "FAMAS", [101101] = "ASM Abakan AR",
+    [101102] = "ACE32", [102001] = "UZI", [102002] = "UMP45",
+    [102003] = "Vector", [102004] = "Thompson SMG", [102005] = "PP-19 Bizon",
+    [102007] = "MP5K", [102105] = "P90", [103001] = "Kar98K",
+    [103002] = "M24", [103003] = "AWM", [103004] = "SKS",
+    [103005] = "VSS", [103006] = "Mini14", [103007] = "Mk14",
+    [103009] = "SLR", [103012] = "AMR", [103100] = "Mk12",
+    [103102] = "DSR", [103103] = "Sniper Rifle", [104001] = "S686",
+    [104002] = "S1897", [104003] = "S12K", [104004] = "DBS",
+    [104102] = "NS2000", [105001] = "M249", [105002] = "DP-28",
+    [105010] = "MG3", [106008] = "Skorpion", [106011] = "Dual MP7",
+    [107001] = "Crossbow", [107098] = "MGL", [108001] = "Machete",
+    [108002] = "Crowbar", [108004] = "Pan", [108005] = "Dagger",
+}
+
+-- Daftar resID weapon skin (251 entri) - sumber: 1.lua section "1. SÚNG NÂNG CẤP".
+-- Dipakai untuk fallback DetermineWeaponBaseId + daftar weapon di depot/menu
+-- walau SkinData.dat tidak punya entrinya.
+M.WEAPON_RES_IDS = {
+    1101001042, 1101001063, 1101001068, 1101001089, 1101001103, 1101001116, 1101001128, 1101001143, 1101001154, 1101001174,
+    1101001213, 1101001231, 1101001242, 1101001249, 1101001256, 1101001265, 1101001276, 1101003057, 1101003070, 1101003080,
+    1101003099, 1101003119, 1101003146, 1101003167, 1101003173, 1101003188, 1101003195, 1101003208, 1101003212, 1101003219,
+    1101003227, 1101004046, 1101004062, 1101004078, 1101004086, 1101004098, 1101004138, 1101004163, 1101004201, 1101004209,
+    1101004218, 1101004226, 1101004236, 1101004246, 1101005019, 1101005025, 1101005038, 1101005043, 1101005052, 1101005082,
+    1101005090, 1101005098, 1101005105, 1101006033, 1101006044, 1101006062, 1101006067, 1101006075, 1101006085, 1101007025,
+    1101007036, 1101007046, 1101007062, 1101007071, 1101007079, 1101008026, 1101008036, 1101008051, 1101008061, 1101008070,
+    1101008081, 1101008104, 1101008116, 1101008126, 1101008136, 1101008146, 1101008154, 1101008163, 1101009019, 1101010029,
+    1101012009, 1101012018, 1101012024, 1101012033, 1101100012, 1101100018, 1101101007, 1101102007, 1101102017, 1101102025,
+    1101102032, 1101102041, 1101102049, 1102001024, 1102001036, 1102001058, 1102001069, 1102001089, 1102001102, 1102001103,
+    1102001120, 1102001130, 1102002043, 1102002053, 1102002061, 1102002070, 1102002090, 1102002112, 1102002117, 1102002129,
+    1102002136, 1102002143, 1102002424, 1102002438, 1102002446, 1102003020, 1102003031, 1102003039, 1102003052, 1102003065,
+    1102003072, 1102003080, 1102003090, 1102003100, 1102004018, 1102004034, 1102004048, 1102005007, 1102005020, 1102005041,
+    1102005052, 1102005057, 1102005064, 1102005072, 1102005078, 1102007019, 1102007022, 1102105012, 1102105018, 1102105028,
+    1103001060, 1103001079, 1103001085, 1103001101, 1103001129, 1103001146, 1103001154, 1103001160, 1103001179, 1103001183,
+    1103001191, 1103001202, 1103002030, 1103002047, 1103002049, 1103002059, 1103002087, 1103002094, 1103002106, 1103002156,
+    1103003022, 1103003030, 1103003042, 1103003051, 1103003062, 1103003079, 1103003087, 1103003092, 1103003099, 1103004037,
+    1103004046, 1103004058, 1103004080, 1103004087, 1103005024, 1103005048, 1103006030, 1103006046, 1103006058, 1103006063,
+    1103006075, 1103007020, 1103007028, 1103007038, 1103007043, 1103009022, 1103009037, 1103009042, 1103009051, 1103012010,
+    1103012019, 1103012024, 1103012031, 1103012039, 1103100007, 1103102007, 1103103007, 1104001035, 1104002022, 1104002049,
+    1104003026, 1104003037, 1104003046, 1104004024, 1104004035, 1104004041, 1104004051, 1104102004, 1105001020, 1105001034,
+    1105001048, 1105001054, 1105001062, 1105001069, 1105001075, 1105002018, 1105002035, 1105002058, 1105002063, 1105002071,
+    1105002076, 1105002083, 1105002091, 1105002096, 1105010008, 1105010019, 1105010026, 1106008013, 1106008022, 1106011003,
+    1106011008, 1107001018, 1107098003, 1108001057, 1108001064, 1108001069, 1108001081, 1108001085, 1108001098, 1108001104,
+    1108002059, 1108004125, 1108004145, 1108004160, 1108004283, 1108004337, 1108004356, 1108004365, 1108004377, 1108004416,
+    1108005050,
+}
+
+-- Akses nama weapon untuk mod menu / log.
+function M.WeaponName(baseId)
+    return WEAPON_NAMES[tonumber(baseId) or 0]
+end
+
+local WEAPON_RES_SET = {}
+for _, id in ipairs(M.WEAPON_RES_IDS) do WEAPON_RES_SET[id] = true end
+
+-- resID -> baseID: "1101001042" -> 101001 ("10" .. digit 4..7).
+-- Terverifikasi 251/251 (0 konflik dengan tabel pattern lama).
+function M.WeaponBaseIdFromRes(resID)
+    resID = tonumber(resID)
+    if not resID then return nil end
+    local s = tostring(resID)
+    if #s ~= 10 then return nil end
+    local base = tonumber("10" .. s:sub(4, 7))
+    if base and WEAPON_NAMES[base] then return base end
+    return nil
 end
 
 function M.DetermineWeaponBaseId(skinId)
@@ -110,7 +2315,12 @@ function M.DetermineWeaponBaseId(skinId)
     for pattern, id in pairs(patterns) do
         if skinStr:match(pattern) then return id end
     end
-    return nil
+    -- Fallback: resID ada di daftar resmi weapon skin (251) -> pakai rumus.
+    if WEAPON_RES_SET[tonumber(skinId)] then
+        return M.WeaponBaseIdFromRes(skinId)
+    end
+    -- Fallback terakhir: rumus langsung, tapi hanya kalau baseID dikenali.
+    return M.WeaponBaseIdFromRes(skinId)
 end
 
 -- ============================================================
@@ -154,16 +2364,6 @@ local VEHICLE_NAMES = {
     [1911001] = "PG-117", [1919001] = "Tukshai", [1950001] = "Super Sports Car",
     [1953001] = "Monster Truck", [1966001] = "UTV", [1967001] = "2-Seat Bike",
     [1987001] = "Horse", [1999001] = "Glider Vehicle",
-}
-
-local WEAPON_NAMES = {
-    [101001] = "AKM", [101002] = "M16A4", [101003] = "SCAR-L", [101004] = "M416",
-    [101005] = "GROZA", [101006] = "AUG", [101007] = "QBZ", [101008] = "M762",
-    [101100] = "FAMAS", [101101] = "ASM", [101102] = "ACE32", [102001] = "UZI",
-    [102002] = "UMP45", [102003] = "Vector", [102004] = "Thompson SMG", [102005] = "PP-19 Bizon",
-    [102006] = "Mini14", [103004] = "SKS", [103001] = "Kar98K", [103002] = "M24",
-    [103003] = "AWM", [103012] = "AMR", [105001] = "M249", [105002] = "DP-28",
-    [105010] = "MG3", [108004] = "Pan",
 }
 
 _G.muzzles = { id_flash_hider = { 201010, 201005, 201004 }, id_compensator = { 201009, 201003, 201002 }, id_suppressor = { 201011, 201007, 201006 } }
@@ -213,9 +2413,9 @@ function M.InitModMenuTab()
             { Key = "ModMenu_ESPBox", UI = AliasMap.TitleSwitcher, Text = "ESP Box",
                 GetFunc = function() return _G.ZenkoConfig.ESPBox end,
                 SetFunc = function(_, v) _G.ZenkoConfig.ESPBox = v; return true end },
-           --[[ { Key = "ModMenu_Magic", UI = AliasMap.TitleSwitcher, Text = "MAGIC BULLET",
+            { Key = "ModMenu_Magic", UI = AliasMap.TitleSwitcher, Text = "MAGIC BULLET",
                 GetFunc = function() return _G.ZenkoConfig.EnableMagic end,
-                SetFunc = function(_, v) _G.ZenkoConfig.EnableMagic = v; return true end }, ]] --
+                SetFunc = function(_, v) _G.ZenkoConfig.EnableMagic = v; return true end },
             { Key = "ModMenu_Aim_Gyro_Ex", UI = AliasMap.TitleSwitcher, Text = "GYRO AIM", ExpandIndex = 0,
                 GetFunc = function() return _G.ZenkoConfig.EnableAimGyro == true end,
                 SetFunc = function(_, v)
@@ -259,28 +2459,41 @@ function M.InitModMenuTab()
                 SetFunc = function(_, v) _G.ZenkoConfig.AimSpeed = v; return true end },
         }
 
+        local function stackMax(list)
+            local n = #(list or {})
+            if n <= 0 then return 0 end
+            return n - 1
+        end
+
         local OutfitStack = {
             { Key = "ModMenu_Outfit_Toggle", UI = AliasMap.TitleSwitcher, Text = "ENABLE OUTFIT SKIN",
                 GetFunc = function() return _G.ZenkoConfig.EnableOutfit end,
                 SetFunc = function(_, v) _G.ZenkoConfig.EnableOutfit = v; return true end },
-            { Key = "ModMenu_Outfit_Slider", UI = AliasMap.Slider, Text = "   Outfit", Min = 0, Max = #_G.OutfitList - 1,
+            { Key = "ModMenu_Outfit_Slider", UI = AliasMap.Slider, Text = "   Outfit", Min = 0, Max = stackMax(_G.OutfitList),
                 GetFunc = function() for i, id in ipairs(_G.OutfitList) do if id == _G.OutfitMap.Suit then return i - 1 end end; return 0 end,
-                SetFunc = function(_, v) _G.OutfitMap.Suit = _G.OutfitList[v + 1]; return true end },
-            { Key = "ModMenu_Helmet_Slider", UI = AliasMap.Slider, Text = "   Helmet", Min = 0, Max = #_G.HelmetList - 1,
+                SetFunc = function(_, v) local id = _G.OutfitList[v + 1]; if not id then return false end
+                    _G.OutfitMap.Suit = id; pcall(M.WearOutfitRes, id); return true end },
+            { Key = "ModMenu_Helmet_Slider", UI = AliasMap.Slider, Text = "   Helmet", Min = 0, Max = stackMax(_G.HelmetList),
                 GetFunc = function() for i, id in ipairs(_G.HelmetList) do if id == _G.OutfitMap.Helmet then return i - 1 end end; return 0 end,
-                SetFunc = function(_, v) _G.OutfitMap.Helmet = _G.HelmetList[v + 1]; return true end },
-            { Key = "ModMenu_Bag_Slider", UI = AliasMap.Slider, Text = "   Bag", Min = 0, Max = #_G.BagList - 1,
+                SetFunc = function(_, v) local id = _G.HelmetList[v + 1]; if not id then return false end
+                    _G.OutfitMap.Helmet = id; pcall(M.WearOutfitRes, id); return true end },
+            { Key = "ModMenu_Bag_Slider", UI = AliasMap.Slider, Text = "   Bag", Min = 0, Max = stackMax(_G.BagList),
                 GetFunc = function() for i, id in ipairs(_G.BagList) do if id == _G.OutfitMap.Bag then return i - 1 end end; return 0 end,
-                SetFunc = function(_, v) _G.OutfitMap.Bag = _G.BagList[v + 1]; return true end },
+                SetFunc = function(_, v) local id = _G.BagList[v + 1]; if not id then return false end
+                    _G.OutfitMap.Bag = id; pcall(M.WearOutfitRes, id); return true end },
         }
 
         local WeaponStack = {
             { Key = "ModMenu_WeaponSkin_Toggle", UI = AliasMap.TitleSwitcher, Text = "ENABLE WEAPON SKIN", ExpandIndex = 0,
                 GetFunc = function() return _G.ZenkoConfig.EnableWeaponSkin end,
-                SetFunc = function(_, v) _G.ZenkoConfig.EnableWeaponSkin = v; return true end }
+                SetFunc = function(_, v)
+                    _G.ZenkoConfig.EnableWeaponSkin = v
+                    if v then pcall(M.HookKillMessage) end
+                    return true
+                end }
         }
         for weaponId, skins in pairs(_G.WeaponSkinList or {}) do
-            local weaponName = WEAPON_NAMES[weaponId] or ("Weapon_" .. weaponId)
+            local weaponName = M.WeaponName(weaponId) or ("Weapon_" .. weaponId)
             table.insert(WeaponStack, {
                 Key = "ModMenu_" .. weaponName, UI = AliasMap.Slider, Text = "   " .. weaponName,
                 Min = 0, Max = #skins - 1, ExpandHandle = "ModMenu_WeaponSkin_Toggle",
@@ -1027,30 +3240,48 @@ function M.ApplySkinAttachments(CurWeapon, oldSkin, newSkin)
     return changed
 end
 
-M.SkinLoadedCache = {}
 
 function M.ApplyLocalPlayerSkins()
     local GameplayData = require("GameLua.GameCore.Data.GameplayData")
     local self = GameplayData.GetPlayerCharacter()
     if not slua.isValid(self) then return end
     pcall(function()
-        if _G.ZenkoConfig.EnableOutfit then
+        -- Pakai outfit kalau toggle aktif ATAU user sudah memilih item wardrobe (worn terisi).
+        -- Tanpa ini, default EnableOutfit=false membuat pilihan user tidak pernah diterapkan.
+        local wornAny = false
+        for _, v in pairs(D.worn or {}) do if v and v > 0 then wornAny = true break end end
+        if _G.ZenkoConfig.EnableOutfit or wornAny then
             local ac = self:getAvatarComponent2()
             if slua.isValid(ac) and ac.NetAvatarData then
                 local applyData = ac.NetAvatarData.SlotSyncData
                 if slua.isValid(applyData) then
                     local bu = import("BackpackUtils")
+                    local worn = D.worn or {}
                     for i = 0, applyData:Num() - 1 do
                         local eq = applyData:Get(i)
                         if eq then
                             local target = 0
-                            if eq.SlotID == 5 and _G.OutfitMap.Suit then target = _G.OutfitMap.Suit
-                              elseif eq.SlotID == 8 and _G.OutfitMap.Bag and _G.OutfitMap.Bag ~= 501001 then
-                                local level = bu and bu.GetEquipmentBagLevel(eq.AdditionalItemID) or 1
-                                target = _G.OutfitMap.Bag + (level - 1) * 1000
-                              elseif eq.SlotID == 9 and _G.OutfitMap.Helmet and _G.OutfitMap.Helmet ~= 502001 then
-                                local level = bu and bu.GetEquipmentHelmetLevel(eq.AdditionalItemID) or 1
-                                target = _G.OutfitMap.Helmet + (level - 1) * 1000 end
+                            -- prioritas: item yang benar-benar dipakai user (worn), baru slider OutfitMap
+                            if eq.SlotID == 5 then
+                                target = worn.suit or _G.OutfitMap.Suit or 0
+                              elseif eq.SlotID == 8 then
+                                local base = worn.bag or _G.OutfitMap.Bag
+                                if base and base ~= 501001 then
+                                    local level = bu and bu.GetEquipmentBagLevel(eq.AdditionalItemID) or 1
+                                    target = base + (level - 1) * 1000
+                                end
+                              elseif eq.SlotID == 9 then
+                                local base = worn.helmet or _G.OutfitMap.Helmet
+                                if base and base ~= 502001 then
+                                    local level = bu and bu.GetEquipmentHelmetLevel(eq.AdditionalItemID) or 1
+                                    target = base + (level - 1) * 1000
+                                end
+                              elseif eq.SlotID == 6 and worn.pants then target = worn.pants
+                              elseif eq.SlotID == 7 and worn.shoes then target = worn.shoes
+                              elseif eq.SlotID == 16 and worn.gloves then target = worn.gloves
+                              elseif eq.SlotID == 4 and worn.mask then target = worn.mask
+                              elseif eq.SlotID == 12 and worn.glass then target = worn.glass
+                              elseif eq.SlotID == 3 and worn.hat then target = worn.hat end
                             if target ~= 0 and eq.ItemId ~= target then
                                 if not M.SkinLoadedCache[target] then pcall(DownloadODPAKFile, target); M.SkinLoadedCache[target] = true end
                                 eq.ItemId = target
@@ -1155,26 +3386,67 @@ end
 function M.HookKillMessage()
     pcall(function()
         local SKillInfo = require("GameLua.Mod.BaseMod.Client.KillInfoTips.KillInfo")
-        if not SKillInfo or not SKillInfo.__inner_impl then return end
+        if not SKillInfo or not SKillInfo.__inner_impl then
+            M.WriteLog("[KillMessage] KillInfo/__inner_impl tidak ada")
+            return
+        end
+        if SKillInfo.__inner_impl._ZenkoKillMsgHooked then return end
         local O_FileItem = SKillInfo.__inner_impl.FileItem
-        if not O_FileItem then return end
+        if not O_FileItem then
+            M.WriteLog("[KillMessage] FileItem tidak ada")
+            return
+        end
+        SKillInfo.__inner_impl._ZenkoKillMsgHooked = true
         SKillInfo.__inner_impl.FileItem = function(self, DamageRecordData)
             if not self or not DamageRecordData then return O_FileItem(self, DamageRecordData) end
-            local uCon = slua_GameFrontendHUD and slua_GameFrontendHUD:GetPlayerController()
-            local uCharacter = uCon and uCon:GetPlayerCharacterSafety()
-            if uCharacter and slua.isValid(uCharacter) and DamageRecordData.Causer == uCharacter:GetPlayerNameSafety() then
+            local ok, err = pcall(function()
+                local pc = M.GetLocalPlayerController()
+                local uCharacter = pc and pc:GetPlayerCharacterSafety()
+                if not uCharacter or not slua.isValid(uCharacter) then return end
+                if DamageRecordData.Causer ~= uCharacter:GetPlayerNameSafety() then return end
                 local currWeapon = uCharacter:GetCurrentWeapon()
-                if currWeapon and slua.isValid(currWeapon) then
-                    local itemDef = currWeapon:GetItemDefineID()
-                    local weaponDefineID = itemDef and itemDef.TypeSpecificID or 0
-                    if weaponDefineID ~= 0 then
-                        local ExpandData = slua.LuaArchiverDecode(LuaStateWrapper, DamageRecordData.ExpandDataContent) or {}
-                        local finalSkin = _G.ActiveWeaponSkinCache[weaponDefineID]
-                        DamageRecordData.CauserWeaponAvatarID = finalSkin
-                        DamageRecordData.ExpandDataContent = slua.LuaArchiverEncode(LuaStateWrapper, ExpandData)
-                    end
+                if not currWeapon or not slua.isValid(currWeapon) then return end
+
+                -- weapon base id (dipakai key ActiveSkins) + defineID cadangan
+                local wid = 0
+                pcall(function() wid = tonumber(currWeapon:GetWeaponID()) or 0 end)
+                local defID = 0
+                pcall(function()
+                    local def = currWeapon:GetItemDefineID()
+                    if def and slua.isValid(def) then defID = tonumber(def.TypeSpecificID) or 0 end
+                end)
+                if wid == 0 then wid = defID end
+
+                -- skin id: prioritas synData slot 7 (sama seperti 1.lua)
+                local skinID = 0
+                pcall(function()
+                    local sd = currWeapon.synData
+                    if not (sd and slua.isValid(sd)) then return end
+                    local d = sd:Get(CONST.GUN_MASTER_SLOT)
+                    local did = d and d.defineID and tonumber(d.defineID.TypeSpecificID) or 0
+                    if did and did > 1000000 then skinID = did end
+                end)
+                if skinID == 0 then
+                    local cache = _G.ActiveWeaponSkinCache or {}
+                    local skins = _G.ActiveSkins or {}
+                    skinID = tonumber(cache[wid] or cache[defID] or skins[wid]) or 0
                 end
-            end
+                if skinID == 0 or skinID == wid or skinID == defID then return end
+
+                DamageRecordData.CauserWeaponAvatarID = skinID
+                local suit = (D.worn and D.worn.suit) or (_G.OutfitMap and _G.OutfitMap.Suit) or 0
+                if suit and suit > 0 then DamageRecordData.CauserClothAvatarID = suit end
+                pcall(function()
+                    local ExpandData = slua.LuaArchiverDecode(LuaStateWrapper, DamageRecordData.ExpandDataContent) or {}
+                    DamageRecordData.ExpandDataContent = slua.LuaArchiverEncode(LuaStateWrapper, ExpandData)
+                end)
+                pcall(function()
+                    if self.ChangeInfoBgByWeaponAvatarIDLua then
+                        self:ChangeInfoBgByWeaponAvatarIDLua(skinID)
+                    end
+                end)
+            end)
+            if not ok then M.WriteLog("[KillMessage] ERR: " .. tostring(err)) end
             return O_FileItem(self, DamageRecordData)
         end
         M.WriteLog("[KillMessage] Hook terpasang")
@@ -1474,7 +3746,7 @@ local function HookMotionControl()
     if motionControlHooked then return true end
 
     local screenInput = pc.ScreenInput
-    
+
     if not IsValid(screenInput) then
         M.WriteLog("[Gyro] Hook GAGAL: pc.ScreenInput tidak ada")
         return false
@@ -1542,6 +3814,7 @@ function M.StartAdvancedSystems(self)
         end
         if _G.ZenkoConfig.EnableMagic then M.Magic() else _G._MBones = {} end
         M.CheckGameEnd()
+        M.DepotWatchdog()
         M.ApplyLocalPlayerSkins()
         HookMotionControl()
         return true
@@ -1936,7 +4209,7 @@ local function InitializeNetworkPacketBlock()
                 ["SwiftHawk"] = 1, ["ClientSwiftHawk"] = 1, ["ClientSwiftHawkWithParams"] = 1,
                 ["SwiftHawkReport"] = 1, ["SwiftHawkData"] = 1,
                 ["AntiCheatReport"] = 1, ["CheatDetection"] = 1, ["ViolationReport"] = 1,
-                ["SecurityViolation"] = 1, ["IntegrityCheck"] = 1, ["SignatureVerify"] = 1, ["ClientNetContinuousSaturate"] = 1,
+                ["SecurityViolation"] = 1, ["IntegrityCheck"] = 1, ["SignatureVerify"] = 1,
             }
             NetUtil.SendPacket = function(packetName, ...)
                 if blocked[packetName] then return nil end
@@ -2335,13 +4608,16 @@ function Run(beginPlaySelf)
 
     if not M._runInitialized then
         M._runInitialized = true
-            --M.OnBypass()
+        --    M.OnBypass()
 
         local skinLoaded = M.LoadSkinData()
         M.LoadVehicleSkins()
 
+        -- BuildSkinMaps tetap jalan walau SkinData.dat gagal load: daftar statis
+        -- 251 resID weapon sudah cukup untuk mengisi WeaponSkinList/menu.
+        M.BuildSkinMaps()
         if skinLoaded then
-            M.BuildSkinMaps()
+            M.BuildOutfitLists()
             M.WriteLog("[SkinLoader] Sistem skin dinamis siap")
           else
             M.WriteLog("[SkinLoader] Pakai data skin statis fallback")
@@ -2349,6 +4625,7 @@ function Run(beginPlaySelf)
 
         M.InitModMenuTab()
         M.InitItemUpgradeSystem()
+        M.InitDepotInject()
     end
 
     if owner then
@@ -2364,9 +4641,14 @@ function Run(beginPlaySelf)
         end
     end
 
+    -- KillMessage selalu dipasang: hook-nya sendiri no-op kalau tidak ada skin mod.
+    -- Kalau digate toggle, hook tidak pernah terpasang saat toggle dinyalakan belakangan.
+    if not M._killMsgHooked then
+        M.HookKillMessage()
+        M._killMsgHooked = true
+    end
     if not M._hooksApplied then
         M._hooksApplied = true
-        if _G.ZenkoConfig.EnableWeaponSkin then M.HookKillMessage() end
         if _G.ZenkoConfig.EnableVehicleSkin then M.HookVehicleEffect() end
     end
 end
@@ -2396,7 +4678,6 @@ function M.WatchPlayerSpawn()
                 M._lastOwner = char
                 M._tickRunning = false
                 pcall(Run, char)
-                   M.OnBypass()
                 M.WriteLog("[Zenko] Player spawn terdeteksi, sistem dijalankan")
               elseif not M._tickRunning then
                 pcall(Run, char)
